@@ -3,7 +3,7 @@
 Kiln is a reproducible experiment runner for systems software.
 You write a TOML spec, Kiln expands it into a deterministic matrix, executes every run natively on your machine, and records content-hashed evidence you can verify and compare later.
 
-It is for benchmarking and A/B style experiments where the question is not just "what was the number" but "can I trust that this number came from this code, on this machine, run exactly once".
+It is for benchmarking and A/B experiments where you need to know which exact code produced each number, on which machine, in a single attempt.
 
 ## What it does
 
@@ -11,15 +11,13 @@ A Kiln campaign freezes its source fingerprint and expanded plan before executin
 Build runs once per campaign.
 Each measured run goes through setup, warmup, one measured command, capture, validation, and teardown.
 
-The guarantees that matter:
-
 - Deterministic planning. Matrix expansion and seed derivation never depend on filesystem order or timing.
-- Immutable evidence. Final run records and copied artifacts are content-hashed; completed records are never overwritten.
-- Honest resume. An interrupted plan resumes with a new run ID and keeps the evidence from the interrupted attempt. A live process group blocks resume instead of being guessed around.
+- Immutable records. Final run records and copied artifacts are content-hashed; completed records are never overwritten.
+- Crash-safe resume. An interrupted plan resumes with a new run ID and keeps the record from the interrupted attempt. A live process group blocks resume instead of being guessed around.
 - Source drift detection. If tracked files change between the original run and a resume, the campaign refuses to continue rather than silently mixing results.
 - Verifiable storage. Every committed file's hash and size is recorded in a manifest you can re-check with one command.
 
-Kiln owns experiment lifecycle and evidence.
+Kiln owns experiment lifecycle and record keeping.
 The invoked program owns everything else: queues, protocols, kernels, workloads, domain rules.
 
 ## Quickstart
@@ -94,7 +92,7 @@ cargo test --workspace
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 ```
 
-The workspace splits into focused crates: `kiln-core` (domain types), `kiln-spec` (TOML loading and matrix expansion), `kiln-runner` (process execution and timeouts), `kiln-capture` (provenance, metrics, logs, files), `kiln-store` (atomic persistence), `kiln-engine` (lifecycle and resume), `kiln-compare` (aggregation and gates), and `kiln-cli`.
+The workspace splits into crates: `kiln-core` (domain types), `kiln-spec` (TOML loading and matrix expansion), `kiln-runner` (process execution and timeouts), `kiln-capture` (provenance, metrics, logs, files), `kiln-store` (atomic persistence), `kiln-engine` (lifecycle and resume), `kiln-compare` (aggregation and gates), and `kiln-cli`.
 Crate boundaries and invariants are documented in [AGENTS.md](AGENTS.md) and [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Status and limitations
@@ -106,4 +104,6 @@ Kiln is under active development and v0.1 formats are not stable.
 - One measured run at a time; campaigns execute sequentially.
 - No daemon, no database, no container orchestration, no DAGs.
 
-No license has been chosen yet.
+## License
+
+Dual licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) at your option.

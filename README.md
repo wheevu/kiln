@@ -11,6 +11,8 @@ A Kiln campaign freezes its source fingerprint and expanded plan before executin
 Build runs once per campaign.
 Each measured run goes through setup, warmup, one measured command, capture, validation, and teardown.
 
+![Kiln campaign: freeze plan, build once, measured runs, commit hashed records](docs/campaign-lifecycle.svg)
+
 - Deterministic planning. Matrix expansion and seed derivation never depend on filesystem order or timing.
 - Immutable records. Final run records and copied artifacts are content-hashed; completed records are never overwritten.
 - Crash-safe resume. An interrupted plan resumes with a new run ID and keeps the record from the interrupted attempt. A live process group blocks resume instead of being guessed around.
@@ -92,8 +94,25 @@ cargo test --workspace
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 ```
 
-The workspace splits into crates: `kiln-core` (domain types), `kiln-spec` (TOML loading and matrix expansion), `kiln-runner` (process execution and timeouts), `kiln-capture` (provenance, metrics, logs, files), `kiln-store` (atomic persistence), `kiln-engine` (lifecycle and resume), `kiln-compare` (aggregation and gates), and `kiln-cli`.
-Crate boundaries and invariants are documented in [AGENTS.md](AGENTS.md) and [ARCHITECTURE.md](ARCHITECTURE.md).
+| Crate | Owns |
+| --- | --- |
+| `kiln-core` | Domain types and pure domain rules |
+| `kiln-spec` | TOML loading, validation, matrix expansion, command resolution |
+| `kiln-runner` | Local process execution, launch handshake, timeouts |
+| `kiln-capture` | Provenance, metrics, logs, declared-file capture |
+| `kiln-store` | Atomic persistence, hashes, manifests, locks |
+| `kiln-engine` | Campaign lifecycle and resume behavior |
+| `kiln-compare` | Grouping, aggregation, deltas, gates |
+| `kiln-cli` | Argument parsing, output formatting, exit codes |
+
+Dependencies point toward `kiln-core`.
+Crate boundaries and invariants are documented in [AGENTS.md](AGENTS.md).
+
+## Documentation
+
+- [ARCHITECTURE.md](ARCHITECTURE.md) - execution model, identity and resume rules, persistence layout
+- [AGENTS.md](AGENTS.md) - crate boundaries, invariants, verification commands
+- [experiments/example.toml](experiments/example.toml) - smallest working spec
 
 ## Status and limitations
 

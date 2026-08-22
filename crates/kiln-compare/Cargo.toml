@@ -1,0 +1,11 @@
+[package]
+name = "kiln-compare"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+kiln-core = { workspace = true }
+serde = { workspace = true }
+
+[lints]
+workspace = true

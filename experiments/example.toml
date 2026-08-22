@@ -1,0 +1,10 @@
+schema = 1
+name = "example"
+
+[run]
+command = "echo hello from {x}"
+warmup = 0
+repetitions = 1
+
+[matrix]
+x = ["world"]

@@ -1,0 +1,18 @@
+[package]
+name = "kiln-capture"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+hex = { workspace = true }
+kiln-core = { path = "../kiln-core" }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

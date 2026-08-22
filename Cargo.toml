@@ -1,0 +1,45 @@
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+anyhow = "1"
+clap = { version = "4.5", features = ["derive"] }
+fs2 = "0.4"
+hex = "0.4"
+humantime = "2"
+kiln-capture = { path = "crates/kiln-capture" }
+kiln-compare = { path = "crates/kiln-compare" }
+kiln-core = { path = "crates/kiln-core" }
+kiln-engine = { path = "crates/kiln-engine" }
+kiln-runner = { path = "crates/kiln-runner" }
+kiln-spec = { path = "crates/kiln-spec" }
+kiln-store = { path = "crates/kiln-store" }
+nix = { version = "0.30", features = ["process", "signal"] }
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+shell-escape = "0.1"
+tempfile = "3"
+thiserror = "2"
+time = { version = "0.3", features = ["formatting", "serde", "serde-well-known"] }
+toml = "0.9"
+ulid = { version = "1", features = ["serde"] }
+url = "2"
+wait-timeout = "0.2"
+walkdir = "2"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"

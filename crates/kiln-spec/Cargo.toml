@@ -1,0 +1,18 @@
+[package]
+name = "kiln-spec"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+hex = { workspace = true }
+humantime = { workspace = true }
+kiln-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+shell-escape = { workspace = true }
+thiserror = { workspace = true }
+toml = { workspace = true }
+
+[lints]
+workspace = true

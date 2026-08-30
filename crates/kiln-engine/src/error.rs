@@ -5,6 +5,8 @@ use std::path::PathBuf;
 /// Errors that can occur during engine operations.
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
+    #[error("parallel run worker panicked")]
+    WorkerPanicked,
     /// Store error.
     #[error("store error: {0}")]
     Store(#[from] kiln_store::StoreError),

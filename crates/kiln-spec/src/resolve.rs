@@ -190,8 +190,23 @@ fn resolve_template(
     matrix_keys: &HashSet<String>,
     allowed_builtins: &[&str],
 ) -> Result<kiln_core::ResolvedCommand, crate::error::SpecError> {
-    let script = resolve_placeholders(&template.script, ctx, matrix_keys, allowed_builtins)?;
-    reject_nul(&script, "script")?;
+    let script = if template.argv.is_empty() {
+        let value = resolve_placeholders(&template.script, ctx, matrix_keys, allowed_builtins)?;
+        reject_nul(&value, "script")?;
+        value
+    } else {
+        String::new()
+    };
+    let argv = template
+        .argv
+        .iter()
+        .enumerate()
+        .map(|(index, value)| {
+            let resolved = resolve_placeholders_raw(value, ctx, matrix_keys, allowed_builtins)?;
+            reject_nul(&resolved, &format!("argv[{index}]"))?;
+            Ok(resolved)
+        })
+        .collect::<Result<Vec<_>, crate::error::SpecError>>()?;
 
     let cwd_str = template.cwd.to_string_lossy().into_owned();
     let cwd_resolved = resolve_placeholders_raw(&cwd_str, ctx, matrix_keys, allowed_builtins)?;
@@ -210,6 +225,7 @@ fn resolve_template(
 
     Ok(kiln_core::ResolvedCommand {
         script,
+        argv,
         cwd: PathBuf::from(cwd_resolved),
         timeout_ms: template.timeout_ms,
         env,
@@ -338,6 +354,7 @@ mod tests {
         let matrix_keys: HashSet<String> = ["val".into()].into();
         let template = CommandTemplate {
             script: "echo {val}".into(),
+            argv: vec![],
             cwd: PathBuf::from("dir {val}"),
             timeout_ms: 60_000,
             env: BTreeMap::from([("VALUE".into(), "{val}".into())]),
@@ -360,6 +377,7 @@ mod tests {
     fn campaign_cwd_and_env_raw() {
         let template = CommandTemplate {
             script: "echo {experiment_id}".into(),
+            argv: vec![],
             cwd: PathBuf::from("build dir {experiment_id}"),
             timeout_ms: 60_000,
             env: BTreeMap::from([("EXP".into(), "{experiment_seed}".into())]),
@@ -376,6 +394,7 @@ mod tests {
         let matrix_keys = HashSet::new();
         let template = CommandTemplate {
             script: "echo hi".into(),
+            argv: vec![],
             cwd: PathBuf::from("."),
             timeout_ms: 60_000,
             env: BTreeMap::from([("MY-VAR".into(), "1".into())]),
@@ -402,6 +421,7 @@ mod tests {
         let matrix_keys: HashSet<String> = ["suffix".into()].into();
         let template = CommandTemplate {
             script: "echo hi".into(),
+            argv: vec![],
             cwd: PathBuf::from("."),
             timeout_ms: 60_000,
             env: BTreeMap::from([("PREFIX_{suffix}".into(), "1".into())]),
@@ -431,6 +451,7 @@ mod tests {
         let matrix_keys: HashSet<String> = ["suffix".into()].into();
         let template = CommandTemplate {
             script: "echo hi".into(),
+            argv: vec![],
             cwd: PathBuf::from("."),
             timeout_ms: 60_000,
             env: BTreeMap::from([("KILN_{suffix}".into(), "fast".into())]),
@@ -448,6 +469,7 @@ mod tests {
         let matrix_keys = HashSet::new();
         let template = CommandTemplate {
             script: "echo hi".into(),
+            argv: vec![],
             cwd: PathBuf::from("dir\0x"),
             timeout_ms: 60_000,
             env: BTreeMap::new(),
@@ -465,6 +487,7 @@ mod tests {
         let matrix_keys = HashSet::new();
         let template = CommandTemplate {
             script: "echo hi".into(),
+            argv: vec![],
             cwd: PathBuf::from("."),
             timeout_ms: 60_000,
             env: BTreeMap::from([("FLAG".into(), "a\0b".into())]),
@@ -482,6 +505,7 @@ mod tests {
         let matrix_keys = HashSet::new();
         let template = CommandTemplate {
             script: "echo hi\0".into(),
+            argv: vec![],
             cwd: PathBuf::from("."),
             timeout_ms: 60_000,
             env: BTreeMap::new(),
@@ -510,6 +534,7 @@ mod tests {
         let matrix_keys: HashSet<String> = ["val".into()].into();
         let template = CommandTemplate {
             script: "echo {val}".into(),
+            argv: vec![],
             cwd: PathBuf::from("."),
             timeout_ms: 60_000,
             env: BTreeMap::new(),
@@ -526,6 +551,7 @@ mod tests {
         let matrix_keys = HashSet::new();
         let template = CommandTemplate {
             script: "make \0build".into(),
+            argv: vec![],
             cwd: PathBuf::from("."),
             timeout_ms: 60_000,
             env: BTreeMap::new(),
@@ -570,6 +596,7 @@ mod tests {
         let matrix_keys = HashSet::new();
         let template = CommandTemplate {
             script: "echo {run_seed}".into(),
+            argv: vec![],
             cwd: PathBuf::from("."),
             timeout_ms: 60_000,
             env: BTreeMap::new(),
@@ -585,6 +612,7 @@ mod tests {
         let matrix_keys = HashSet::new();
         let template = CommandTemplate {
             script: "echo {experiment_id} {experiment_seed}".into(),
+            argv: vec![],
             cwd: PathBuf::from("."),
             timeout_ms: 60_000,
             env: BTreeMap::new(),

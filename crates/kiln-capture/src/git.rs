@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -179,9 +180,18 @@ pub fn capture_git(cwd: &Path) -> Result<GitState, CaptureError> {
     let dirty = tracked_diff_sha256.is_some() || !untracked.is_empty();
 
     // 7. Submodule status hash
-    let submodule_state_sha256 =
-        git_output_opt(&repository_root, &["submodule", "status", "--recursive"])
-            .map(|s| hash::sha256_bytes(s.as_bytes()));
+    let submodule_status =
+        git_output_opt(&repository_root, &["submodule", "status", "--recursive"]);
+    let submodule_state_sha256 = submodule_status
+        .as_ref()
+        .map(|status| hash::sha256_bytes(status.as_bytes()));
+    let submodules = submodule_status
+        .as_deref()
+        .map(parse_submodules)
+        .unwrap_or_default();
+    let worktree_state_sha256 =
+        git_output_opt(&repository_root, &["worktree", "list", "--porcelain"])
+            .map(|state| hash::sha256_bytes(state.as_bytes()));
 
     Ok(GitState {
         repository_root,
@@ -193,7 +203,23 @@ pub fn capture_git(cwd: &Path) -> Result<GitState, CaptureError> {
         untracked_count,
         untracked_sha256,
         submodule_state_sha256,
+        submodules,
+        worktree_state_sha256,
     })
+}
+
+fn parse_submodules(status: &str) -> BTreeMap<String, String> {
+    status
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line
+                .trim_start_matches([' ', '-', '+', 'U'])
+                .split_whitespace();
+            let commit = fields.next()?;
+            let path = fields.next()?;
+            Some((path.to_string(), commit.to_string()))
+        })
+        .collect()
 }
 
 #[cfg(test)]

@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fs;
 use std::process::Command;
 
 use kiln_core::EnvironmentSnapshot;
@@ -15,6 +16,32 @@ fn cmd_output(cmd: &str, args: &[&str]) -> Option<String> {
     } else {
         None
     }
+}
+
+fn read_trimmed(path: &str) -> Option<String> {
+    fs::read_to_string(path)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn cpuinfo_value(field: &str) -> Option<String> {
+    let cpuinfo = fs::read_to_string("/proc/cpuinfo").ok()?;
+    cpuinfo.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        (key.trim() == field).then(|| value.trim().to_string())
+    })
+}
+
+fn linux_container() -> Option<String> {
+    if std::path::Path::new("/.dockerenv").exists() {
+        return Some("docker".to_string());
+    }
+    let cgroup = read_trimmed("/proc/1/cgroup")?;
+    ["docker", "kubepods", "containerd", "podman", "lxc"]
+        .into_iter()
+        .find(|marker| cgroup.contains(marker))
+        .map(str::to_string)
 }
 
 /// Capture the runtime environment (macOS / Linux).
@@ -77,6 +104,57 @@ pub fn capture_environment() -> Result<EnvironmentSnapshot, CaptureError> {
         })
         .collect();
 
+    let mut extra = BTreeMap::new();
+    let cpu_model = if os == "Linux" {
+        cpuinfo_value("model name").or_else(|| cpuinfo_value("Hardware"))
+    } else {
+        cmd_output("sysctl", &["-n", "machdep.cpu.brand_string"])
+            .or_else(|| cmd_output("sysctl", &["-n", "hw.model"]))
+    };
+    extra.insert(
+        "cpu_model".to_string(),
+        cpu_model.unwrap_or_else(|| "unavailable".to_string()),
+    );
+    extra.insert(
+        "microcode".to_string(),
+        cpuinfo_value("microcode").unwrap_or_else(|| "unavailable".to_string()),
+    );
+    extra.insert(
+        "kernel_cmdline".to_string(),
+        read_trimmed("/proc/cmdline").unwrap_or_else(|| "unavailable".to_string()),
+    );
+    extra.insert(
+        "cpu_governor".to_string(),
+        read_trimmed("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
+            .unwrap_or_else(|| "unavailable".to_string()),
+    );
+    let turbo = read_trimmed("/sys/devices/system/cpu/intel_pstate/no_turbo")
+        .map(|value| if value == "0" { "enabled" } else { "disabled" }.to_string())
+        .or_else(|| read_trimmed("/sys/devices/system/cpu/cpufreq/boost"));
+    extra.insert(
+        "turbo".to_string(),
+        turbo.unwrap_or_else(|| "unavailable".to_string()),
+    );
+    extra.insert(
+        "numa_nodes".to_string(),
+        read_trimmed("/sys/devices/system/node/online")
+            .unwrap_or_else(|| "unavailable".to_string()),
+    );
+    extra.insert(
+        "virtualization".to_string(),
+        cmd_output("systemd-detect-virt", &[]).unwrap_or_else(|| {
+            if os == "Darwin" {
+                "host-or-undetected".to_string()
+            } else {
+                "unavailable".to_string()
+            }
+        }),
+    );
+    extra.insert(
+        "container".to_string(),
+        linux_container().unwrap_or_else(|| "none-detected".to_string()),
+    );
+
     Ok(EnvironmentSnapshot {
         os,
         kernel,
@@ -86,7 +164,7 @@ pub fn capture_environment() -> Result<EnvironmentSnapshot, CaptureError> {
         total_ram_bytes,
         load_average,
         tools,
-        extra: BTreeMap::new(),
+        extra,
     })
 }
 
@@ -110,5 +188,17 @@ mod tests {
         assert!(env.tools.contains_key("cargo"));
         // Optional numeric fields should be populated on real machines
         assert!(env.logical_cpus.is_some());
+        for key in [
+            "cpu_model",
+            "microcode",
+            "kernel_cmdline",
+            "cpu_governor",
+            "turbo",
+            "numa_nodes",
+            "virtualization",
+            "container",
+        ] {
+            assert!(env.extra.contains_key(key), "missing {key}");
+        }
     }
 }

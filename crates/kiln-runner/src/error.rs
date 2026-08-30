@@ -5,6 +5,21 @@ use thiserror::Error;
 /// Errors that can occur during runner setup or execution.
 #[derive(Debug, Error)]
 pub enum RunnerError {
+    /// Exactly one command mode must be selected.
+    #[error("set exactly one of shell command or argv")]
+    InvalidCommandMode,
+
+    /// Affinity must be set while the launch supervisor is stopped.
+    #[error("CPU affinity requires a handshaken run_dir")]
+    AffinityRequiresHandshake,
+
+    /// The current platform cannot apply CPU affinity.
+    #[error("CPU affinity is unsupported on {platform}")]
+    AffinityUnsupported { platform: &'static str },
+
+    /// Applying the requested logical CPU set failed.
+    #[error("failed to set CPU affinity for pid {pid}: {source}")]
+    SetAffinity { pid: i32, source: nix::errno::Errno },
     /// Timeout duration must be greater than zero.
     #[error("timeout must be greater than zero")]
     InvalidTimeout,

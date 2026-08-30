@@ -6,13 +6,15 @@ mod error;
 pub mod git;
 pub mod hash;
 pub mod metrics;
+pub mod preflight;
 
-pub use artifacts::declare_artifacts;
+pub use artifacts::{declare_artifacts, declare_artifacts_with_limit};
 pub use environment::capture_environment;
 pub use error::CaptureError;
 pub use git::capture_git;
 pub use hash::{sha256_bytes, sha256_file};
 pub use metrics::extract_stdout_json;
+pub use preflight::{PreflightReport, run_preflight};
 
 // Re-export core domain types for downstream consumers.
 pub use kiln_core::{

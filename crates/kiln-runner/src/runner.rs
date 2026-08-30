@@ -63,6 +63,21 @@ kill -s STOP \"$kiln_pid\" || exit 99
 /bin/sh -c \"$2\"
 exit $?";
 
+/// Launch handshake for an exact argv command.
+///
+/// `$1` is the launch path, `$2` is the run token, and the remaining
+/// positional parameters are the executable and its arguments.
+const LAUNCH_WRAPPER_ARGV: &str = "\
+kiln_pid=$$
+if [ -d \"$1\" ]; then exit 96; fi
+kiln_tmp=\"$1.tmp.$kiln_pid\"
+printf '%s %s\\n' \"$kiln_pid\" \"$2\" > \"$kiln_tmp\" || exit 97
+mv -f \"$kiln_tmp\" \"$1\" || exit 98
+kill -s STOP \"$kiln_pid\" || exit 99
+shift 2
+\"$@\"
+exit $?";
+
 /// How long the parent waits for the wrapper to reach its SIGSTOP checkpoint.
 const LAUNCH_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Poll interval while waiting for the wrapper to stop itself.
@@ -140,7 +155,10 @@ impl NativeRunner {
         let stdout_file = open_output(&request.stdout_path)?;
         let stderr_file = open_output(&request.stderr_path)?;
 
-        let mut cmd = Command::new("/bin/sh");
+        let mut cmd = match (&launch_mode, request.argv.first()) {
+            (LaunchMode::Direct, Some(program)) => Command::new(program),
+            _ => Command::new("/bin/sh"),
+        };
         cmd.current_dir(&request.cwd)
             .stdout(Stdio::from(stdout_file))
             .stderr(Stdio::from(stderr_file))
@@ -148,22 +166,35 @@ impl NativeRunner {
 
         match &launch_mode {
             LaunchMode::Direct => {
-                cmd.arg("-c").arg(&request.command);
+                if request.argv.is_empty() {
+                    cmd.arg("-c").arg(&request.command);
+                } else {
+                    cmd.args(&request.argv[1..]);
+                }
             }
             LaunchMode::Handshaken {
                 launch_pid_path,
                 token,
             } => {
-                // The script travels as the positional parameter `$2`, quoted
-                // at use site, so its content cannot inject wrapper syntax.
-                // The token rides as `$3` and stays in the supervisor's
-                // command line for the whole execution.
-                cmd.arg("-c")
-                    .arg(LAUNCH_WRAPPER)
-                    .arg("kiln-launcher")
-                    .arg(launch_pid_path)
-                    .arg(&request.command)
-                    .arg(token);
+                if request.argv.is_empty() {
+                    // The script travels as positional parameter `$2`, quoted
+                    // at use site, so its content cannot inject wrapper syntax.
+                    cmd.arg("-c")
+                        .arg(LAUNCH_WRAPPER)
+                        .arg("kiln-launcher")
+                        .arg(launch_pid_path)
+                        .arg(&request.command)
+                        .arg(token);
+                } else {
+                    // The wrapper shell performs only the launch handshake.
+                    // It invokes the target with `"$@"`, preserving argv exactly.
+                    cmd.arg("-c")
+                        .arg(LAUNCH_WRAPPER_ARGV)
+                        .arg("kiln-launcher")
+                        .arg(launch_pid_path)
+                        .arg(token)
+                        .args(&request.argv);
+                }
             }
         }
 
@@ -186,9 +217,14 @@ impl NativeRunner {
             cmd.env(k, v);
         }
 
+        let display_command = if request.argv.is_empty() {
+            request.command.clone()
+        } else {
+            format!("{:?}", request.argv)
+        };
         let mut child = cmd
             .spawn()
-            .map_err(|e| RunnerError::SpawnFailed(format!("{}: {}", request.command, e)))?;
+            .map_err(|e| RunnerError::SpawnFailed(format!("{display_command}: {e}")))?;
 
         let pid = child.id() as i32;
         let pgid = getpgid(Some(Pid::from_raw(pid)))
@@ -208,6 +244,7 @@ impl NativeRunner {
                 // supervisor: it must never be left parked or leaked.
                 if let Err(e) = await_launcher_stopped(pid)
                     .and_then(|()| validate_launch_pid_file(launch_pid_path, pid, token))
+                    .and_then(|()| apply_cpu_affinity(pid, &request.cpu_affinity))
                 {
                     let _ = signal_group(pgid, Signal::SIGKILL);
                     let _ = child.wait();
@@ -363,6 +400,18 @@ impl Runner for NativeRunner {
 }
 
 fn validate_request(req: &ExecutionRequest) -> Result<(), RunnerError> {
+    if req.command.is_empty() == req.argv.is_empty() {
+        return Err(RunnerError::InvalidCommandMode);
+    }
+    if !req.cpu_affinity.is_empty()
+        && req
+            .runtime_env
+            .as_ref()
+            .and_then(|rt| rt.run_dir.as_ref())
+            .is_none()
+    {
+        return Err(RunnerError::AffinityRequiresHandshake);
+    }
     if req.timeout.is_zero() {
         return Err(RunnerError::InvalidTimeout);
     }
@@ -382,6 +431,31 @@ fn validate_request(req: &ExecutionRequest) -> Result<(), RunnerError> {
         });
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn apply_cpu_affinity(pid: i32, cpus: &[usize]) -> Result<(), RunnerError> {
+    if cpus.is_empty() {
+        return Ok(());
+    }
+    let mut set = nix::sched::CpuSet::new();
+    for cpu in cpus {
+        set.set(*cpu)
+            .map_err(|source| RunnerError::SetAffinity { pid, source })?;
+    }
+    nix::sched::sched_setaffinity(Pid::from_raw(pid), &set)
+        .map_err(|source| RunnerError::SetAffinity { pid, source })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn apply_cpu_affinity(_pid: i32, cpus: &[usize]) -> Result<(), RunnerError> {
+    if cpus.is_empty() {
+        Ok(())
+    } else {
+        Err(RunnerError::AffinityUnsupported {
+            platform: std::env::consts::OS,
+        })
+    }
 }
 
 fn prepare_output_dirs(req: &ExecutionRequest) -> Result<(), RunnerError> {
@@ -582,6 +656,8 @@ mod tests {
     fn make_request(tmp: &TempDir, command: &str) -> ExecutionRequest {
         ExecutionRequest {
             command: command.to_string(),
+            argv: vec![],
+            cpu_affinity: vec![],
             cwd: tmp.path().to_path_buf(),
             env: HashMap::new(),
             stdout_path: tmp.path().join("stdout.log"),
@@ -608,6 +684,24 @@ mod tests {
         assert!(result.process_group_id > 0);
         assert!(result.duration_ns > 0);
         assert_eq!(read(&req.stdout_path), "hello\n");
+    }
+
+    #[test]
+    fn exact_argv_does_not_invoke_user_input_as_shell_syntax() {
+        let tmp = TempDir::new().unwrap();
+        let marker = tmp.path().join("must-not-exist");
+        let mut request = make_request(&tmp, "unused");
+        request.command.clear();
+        request.argv = vec![
+            "printf".to_string(),
+            "%s".to_string(),
+            format!("$(touch {})", marker.display()),
+        ];
+
+        let result = NativeRunner::new().execute(&request).unwrap();
+        assert_eq!(result.outcome, Outcome::Exited(0));
+        assert_eq!(read(&request.stdout_path), request.argv[2]);
+        assert!(!marker.exists());
     }
 
     #[test]
@@ -639,6 +733,8 @@ mod tests {
         let runner = NativeRunner::new();
         let req = ExecutionRequest {
             command: "pwd".to_string(),
+            argv: vec![],
+            cpu_affinity: vec![],
             cwd: sub.clone(),
             env: HashMap::new(),
             stdout_path: sub.join("out.log"),
@@ -830,6 +926,8 @@ mod tests {
         let runner = NativeRunner::new();
         let req = ExecutionRequest {
             command: "echo hi".to_string(),
+            argv: vec![],
+            cpu_affinity: vec![],
             cwd: "/nonexistent/path/xyz".into(),
             env: HashMap::new(),
             stdout_path: "/tmp/kiln_test_stdout".into(),
@@ -849,6 +947,8 @@ mod tests {
         let runner = NativeRunner::new();
         let req = ExecutionRequest {
             command: "echo ok".to_string(),
+            argv: vec![],
+            cpu_affinity: vec![],
             cwd: tmp.path().to_path_buf(),
             env: HashMap::new(),
             stdout_path: tmp.path().join("deep").join("nested").join("stdout.log"),
@@ -974,6 +1074,8 @@ mod tests {
     fn handshaken_request(tmp: &TempDir, command: &str) -> ExecutionRequest {
         ExecutionRequest {
             command: command.to_string(),
+            argv: vec![],
+            cpu_affinity: vec![],
             cwd: tmp.path().to_path_buf(),
             env: HashMap::new(),
             stdout_path: tmp.path().join("stdout.log"),
@@ -1003,6 +1105,24 @@ mod tests {
         assert!(matches!(error, RunnerError::ObserverFailed { .. }));
         assert!(!marker.exists());
         assert!(!tmp.path().join("launch.pid").exists());
+    }
+
+    #[test]
+    fn handshaken_exact_argv_preserves_argument_boundaries() {
+        let tmp = TempDir::new().unwrap();
+        let mut request = handshaken_request(&tmp, "unused");
+        request.command.clear();
+        request.argv = vec![
+            "printf".to_string(),
+            "[%s]".to_string(),
+            "space and $shell".to_string(),
+        ];
+
+        let result = NativeRunner::new()
+            .execute_with_observer(&request, &NoopOnSpawn)
+            .unwrap();
+        assert_eq!(result.outcome, Outcome::Exited(0));
+        assert_eq!(read(&request.stdout_path), "[space and $shell]");
     }
 
     #[test]

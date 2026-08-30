@@ -22,6 +22,12 @@ pub struct GitState {
     #[serde(default)]
     pub untracked_sha256: Option<String>,
     pub submodule_state_sha256: Option<String>,
+    /// Exact submodule path to commit mapping when submodules exist.
+    #[serde(default)]
+    pub submodules: BTreeMap<String, String>,
+    /// Hash of `git worktree list --porcelain` for worktree provenance.
+    #[serde(default)]
+    pub worktree_state_sha256: Option<String>,
 }
 
 /// Environment snapshot capturing machine state for reproducibility.
@@ -54,6 +60,8 @@ mod tests {
             untracked_count: 0,
             untracked_sha256: None,
             submodule_state_sha256: None,
+            submodules: BTreeMap::new(),
+            worktree_state_sha256: None,
         };
         let json = serde_json::to_string(&state).unwrap();
         let parsed: GitState = serde_json::from_str(&json).unwrap();
@@ -72,6 +80,8 @@ mod tests {
             untracked_count: 5,
             untracked_sha256: Some("fingerprint".to_string()),
             submodule_state_sha256: Some("def456".to_string()),
+            submodules: BTreeMap::from([("deps/lib".to_string(), "def456".to_string())]),
+            worktree_state_sha256: Some("worktrees".to_string()),
         };
         let json = serde_json::to_string(&state).unwrap();
         let parsed: GitState = serde_json::from_str(&json).unwrap();
@@ -94,6 +104,8 @@ mod tests {
         }"#;
         let parsed: GitState = serde_json::from_str(legacy).unwrap();
         assert_eq!(parsed.untracked_sha256, None);
+        assert!(parsed.submodules.is_empty());
+        assert_eq!(parsed.worktree_state_sha256, None);
     }
 
     #[test]

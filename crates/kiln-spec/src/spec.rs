@@ -48,6 +48,7 @@ struct SpecHashPayload<'a> {
     schema: u32,
     name: &'a str,
     experiment_seed: Option<u64>,
+    dependencies: &'a BTreeMap<String, String>,
     build: Option<&'a CommandTemplate>,
     run: &'a CommandTemplate,
     setup: &'a [CommandTemplate],
@@ -56,6 +57,9 @@ struct SpecHashPayload<'a> {
     repetitions: u32,
     timeout_ms: u64,
     parallelism: u32,
+    cpu_sets: &'a [Vec<usize>],
+    machine_mode: &'a str,
+    execution_order: &'a str,
     exclusive_machine: bool,
     /// Matrix values as tagged objects so integer/float/bool/string
     /// variants stay distinguishable (e.g. integer 1 vs float 1.0).
@@ -68,6 +72,7 @@ struct SpecHashPayload<'a> {
 pub struct ExperimentSpec {
     pub name: String,
     pub experiment_seed: Option<u64>,
+    pub dependencies: BTreeMap<String, String>,
     pub build: Option<CommandTemplate>,
     pub run: CommandTemplate,
     pub warmup: usize,
@@ -78,6 +83,9 @@ pub struct ExperimentSpec {
     pub setup: Vec<CommandTemplate>,
     pub teardown: Vec<CommandTemplate>,
     pub parallelism: u32,
+    pub cpu_sets: Vec<Vec<usize>>,
+    pub machine_mode: String,
+    pub execution_order: String,
     pub exclusive_machine: bool,
 }
 
@@ -93,6 +101,7 @@ impl ExperimentSpec {
             schema: 1,
             name: &self.name,
             experiment_seed: self.experiment_seed,
+            dependencies: &self.dependencies,
             build: self.build.as_ref(),
             run: &self.run,
             setup: &self.setup,
@@ -101,6 +110,9 @@ impl ExperimentSpec {
             repetitions: self.repetitions,
             timeout_ms: self.timeout_ms,
             parallelism: self.parallelism,
+            cpu_sets: &self.cpu_sets,
+            machine_mode: &self.machine_mode,
+            execution_order: &self.execution_order,
             exclusive_machine: self.exclusive_machine,
             matrix,
             capture: &self.capture,
@@ -132,8 +144,20 @@ pub(crate) fn validate(
     if raw.name.is_empty() {
         return Err(crate::error::SpecError::EmptyName);
     }
-    if raw.run.command.is_empty() {
-        return Err(crate::error::SpecError::EmptyCommand);
+    if raw
+        .dependencies
+        .iter()
+        .any(|(name, path)| name.trim().is_empty() || path.trim().is_empty())
+    {
+        return Err(crate::error::SpecError::InvalidDependency);
+    }
+    let has_script = !raw.run.command.is_empty();
+    let has_argv = !raw.run.argv.is_empty();
+    if has_script == has_argv {
+        return Err(crate::error::SpecError::AmbiguousRunCommand);
+    }
+    if has_argv && raw.run.argv.iter().any(String::is_empty) {
+        return Err(crate::error::SpecError::InvalidArgv);
     }
 
     let warmup = raw.run.warmup.unwrap_or(0);
@@ -154,10 +178,49 @@ pub(crate) fn validate(
     }
 
     let parallelism = raw.execution.as_ref().map_or(1, |e| e.parallelism);
-    if parallelism != 1 {
-        return Err(crate::error::SpecError::NonUnitParallelism { got: parallelism });
+    if parallelism == 0 {
+        return Err(crate::error::SpecError::ZeroParallelism);
+    }
+    let cpu_sets = raw
+        .execution
+        .as_ref()
+        .map_or_else(Vec::new, |e| e.cpu_sets.clone());
+    if parallelism > 1 {
+        if cpu_sets.len() != parallelism as usize || cpu_sets.iter().any(Vec::is_empty) {
+            return Err(crate::error::SpecError::CpuSetCount {
+                parallelism,
+                got: cpu_sets.len(),
+            });
+        }
+        let mut seen = std::collections::HashSet::new();
+        for cpu in cpu_sets.iter().flatten() {
+            if !seen.insert(*cpu) {
+                return Err(crate::error::SpecError::CpuSetOverlap { cpu: *cpu });
+            }
+        }
     }
     let exclusive_machine = raw.execution.as_ref().is_none_or(|e| e.exclusive_machine);
+    let machine_mode = raw
+        .execution
+        .as_ref()
+        .map_or("warm", |execution| execution.machine_mode.as_str());
+    if !matches!(machine_mode, "warm" | "cold") {
+        return Err(crate::error::SpecError::MachineMode(
+            machine_mode.to_string(),
+        ));
+    }
+    if machine_mode == "cold" && (!exclusive_machine || parallelism != 1 || warmup != 0) {
+        return Err(crate::error::SpecError::InvalidColdMode);
+    }
+    let execution_order = raw
+        .execution
+        .as_ref()
+        .map_or("plan", |execution| execution.order.as_str());
+    if !matches!(execution_order, "plan" | "alternating" | "seeded-random") {
+        return Err(crate::error::SpecError::ExecutionOrder(
+            execution_order.to_string(),
+        ));
+    }
 
     let matrix = validate_matrix(raw.matrix.as_ref())?;
 
@@ -165,6 +228,7 @@ pub(crate) fn validate(
 
     let build = raw.build.map(|b| CommandTemplate {
         script: b.command,
+        argv: vec![],
         cwd: b
             .cwd
             .map(PathBuf::from)
@@ -175,6 +239,7 @@ pub(crate) fn validate(
 
     let run = CommandTemplate {
         script: raw.run.command,
+        argv: raw.run.argv,
         cwd: raw
             .run
             .cwd
@@ -246,6 +311,7 @@ pub(crate) fn validate(
     Ok(ExperimentSpec {
         name: raw.name,
         experiment_seed: raw.experiment_seed,
+        dependencies: raw.dependencies,
         build,
         run,
         warmup,
@@ -256,6 +322,9 @@ pub(crate) fn validate(
         setup,
         teardown,
         parallelism,
+        cpu_sets,
+        machine_mode: machine_mode.to_string(),
+        execution_order: execution_order.to_string(),
         exclusive_machine,
     })
 }
@@ -345,6 +414,7 @@ fn validate_command_array(
             }
             vec![CommandTemplate {
                 script: entry.command,
+                argv: vec![],
                 cwd: entry
                     .cwd
                     .map(PathBuf::from)
@@ -361,6 +431,7 @@ fn validate_command_array(
                 }
                 cmds.push(CommandTemplate {
                     script: entry.command,
+                    argv: vec![],
                     cwd: entry
                         .cwd
                         .map(PathBuf::from)

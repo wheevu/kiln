@@ -10,7 +10,9 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use kiln_capture::{capture_environment, declare_artifacts, extract_stdout_json};
+use kiln_capture::{
+    capture_environment, declare_artifacts_with_limit, extract_stdout_json, run_preflight,
+};
 use kiln_core::{
     ArtifactRequest, CampaignState, EnvironmentSnapshot, ExitStatus, ExperimentId, ExperimentPlan,
     MetricSet, RunId, RunPlan, RunPlanId, RunRecord, RunState, RunVerdict,
@@ -125,6 +127,7 @@ impl Engine {
         let total = plan.runs.len();
 
         self.verify_source(plan)?;
+        let preflight = run_preflight(&self.root, 1024 * 1024 * 1024, &plan.cpu_sets)?;
         self.store.create_campaign(&eid_str)?;
         let _campaign_lock = self.store.lock_campaign(&eid_str)?;
         let _machine_lock = if plan.exclusive_machine {
@@ -133,6 +136,14 @@ impl Engine {
             None
         };
         self.store.commit_plan(&eid_str, plan)?;
+
+        let preflight_path = self.store.campaign_dir(&eid_str).join("preflight.json");
+        let preflight_bytes =
+            serde_json::to_vec_pretty(&preflight).map_err(|source| EngineError::Json {
+                path: preflight_path.clone(),
+                source,
+            })?;
+        kiln_store::immutable_write_bytes(&preflight_path, &preflight_bytes)?;
 
         let spec_path = self.store.campaign_dir(&eid_str).join("spec.toml");
         kiln_store::immutable_write_bytes(&spec_path, original_spec.as_bytes())?;
@@ -158,18 +169,20 @@ impl Engine {
         let mut failed: usize = 0;
         self.write_campaign_status(&eid_str, CampaignState::Running, 0, 0, total)?;
 
-        for run_plan in &plan.runs {
-            let verdict = self.execute_single_run(plan, run_plan, &eid_str)?;
-            match verdict {
-                RunVerdict::Complete => completed += 1,
-                _ => failed += 1,
+        let indexed_runs: Vec<_> = plan.runs.iter().enumerate().collect();
+        for batch in indexed_runs.chunks(plan.parallelism as usize) {
+            for verdict in self.execute_run_batch(plan, batch, &eid_str)? {
+                match verdict {
+                    RunVerdict::Complete => completed += 1,
+                    _ => failed += 1,
+                }
+                let state = if failed > 0 {
+                    CampaignState::Failed
+                } else {
+                    CampaignState::Running
+                };
+                self.write_campaign_status(&eid_str, state, completed, failed, total)?;
             }
-            let state = if failed > 0 {
-                CampaignState::Failed
-            } else {
-                CampaignState::Running
-            };
-            self.write_campaign_status(&eid_str, state, completed, failed, total)?;
         }
 
         // Final counters are derived from the immutable records, not the loop.
@@ -271,24 +284,27 @@ impl Engine {
 
         self.write_campaign_status(&eid_str, CampaignState::Running, completed, failed, total)?;
 
-        for run_plan in &plan.runs {
+        let pending: Vec<_> = plan
+            .runs
+            .iter()
+            .enumerate()
+            .filter(|(_, run_plan)| !tally.is_finished(run_plan.run_plan_id))
+            .collect();
+        for batch in pending.chunks(plan.parallelism as usize) {
             // Finished plans are never re-executed: Complete stays complete and
             // a terminal failure stays failed instead of being auto-retried.
-            if tally.is_finished(run_plan.run_plan_id) {
-                continue;
+            for verdict in self.execute_run_batch(&plan, batch, &eid_str)? {
+                match verdict {
+                    RunVerdict::Complete => completed += 1,
+                    _ => failed += 1,
+                }
+                let state = if failed > 0 {
+                    CampaignState::Failed
+                } else {
+                    CampaignState::Running
+                };
+                self.write_campaign_status(&eid_str, state, completed, failed, total)?;
             }
-
-            let verdict = self.execute_single_run(&plan, run_plan, &eid_str)?;
-            match verdict {
-                RunVerdict::Complete => completed += 1,
-                _ => failed += 1,
-            }
-            let state = if failed > 0 {
-                CampaignState::Failed
-            } else {
-                CampaignState::Running
-            };
-            self.write_campaign_status(&eid_str, state, completed, failed, total)?;
         }
 
         let final_state = if failed == 0 {
@@ -349,6 +365,38 @@ impl Engine {
             }
         }
         Ok(records)
+    }
+
+    /// Execute a bounded batch while retaining the plan's stored order.
+    ///
+    /// Batches are formed from consecutive plan entries. Threads launch in
+    /// that order and results are joined in the same order. Completion timing
+    /// may differ, but neither the immutable plan nor result accounting is
+    /// reordered.
+    fn execute_run_batch(
+        &self,
+        plan: &ExperimentPlan,
+        batch: &[(usize, &RunPlan)],
+        experiment_id: &str,
+    ) -> Result<Vec<RunVerdict>, EngineError> {
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(batch.len());
+            for (index, run_plan) in batch {
+                let cpu_affinity = plan
+                    .cpu_sets
+                    .get(*index % plan.cpu_sets.len().max(1))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                handles.push(scope.spawn(move || {
+                    self.execute_single_run(plan, run_plan, experiment_id, cpu_affinity)
+                }));
+            }
+
+            handles
+                .into_iter()
+                .map(|handle| handle.join().map_err(|_| EngineError::WorkerPanicked)?)
+                .collect()
+        })
     }
 }
 
@@ -447,22 +495,38 @@ impl Engine {
     }
 
     fn verify_source(&self, plan: &ExperimentPlan) -> Result<(), EngineError> {
-        let source = match &plan.source_revision {
-            Some(s) => s,
-            None => return Ok(()),
-        };
-        let current = kiln_capture::capture_git(&self.root)?;
+        if let Some(source) = &plan.source_revision {
+            self.verify_git_state(&self.root, source, "source")?;
+        }
+        for (name, dependency) in &plan.dependencies {
+            let path = if dependency.path.is_absolute() {
+                dependency.path.clone()
+            } else {
+                self.root.join(&dependency.path)
+            };
+            self.verify_git_state(&path, &dependency.git, &format!("dependency '{name}'"))?;
+        }
+        Ok(())
+    }
+
+    fn verify_git_state(
+        &self,
+        path: &Path,
+        source: &kiln_core::GitState,
+        label: &str,
+    ) -> Result<(), EngineError> {
+        let current = kiln_capture::capture_git(path)?;
 
         if let (Some(expected), Some(actual)) = (&source.commit, &current.commit) {
             if expected != actual {
                 return Err(EngineError::SourceDrift {
-                    detail: format!("commit drift: expected {expected}, got {actual}"),
+                    detail: format!("{label} commit drift: expected {expected}, got {actual}"),
                 });
             }
         } else if source.commit.is_some() != current.commit.is_some() {
             return Err(EngineError::SourceDrift {
                 detail: format!(
-                    "commit presence drift: expected {:?}, got {:?}",
+                    "{label} commit presence drift: expected {:?}, got {:?}",
                     source.commit, current.commit
                 ),
             });
@@ -471,7 +535,7 @@ impl Engine {
         if source.tracked_diff_sha256 != current.tracked_diff_sha256 {
             return Err(EngineError::SourceDrift {
                 detail: format!(
-                    "tracked diff drift: expected {:?}, got {:?}",
+                    "{label} tracked diff drift: expected {:?}, got {:?}",
                     source.tracked_diff_sha256, current.tracked_diff_sha256
                 ),
             });
@@ -480,7 +544,7 @@ impl Engine {
         if source.dirty != current.dirty {
             return Err(EngineError::SourceDrift {
                 detail: format!(
-                    "dirty drift: expected {}, got {}",
+                    "{label} dirty drift: expected {}, got {}",
                     source.dirty, current.dirty
                 ),
             });
@@ -489,7 +553,7 @@ impl Engine {
         if source.untracked_count != current.untracked_count {
             return Err(EngineError::SourceDrift {
                 detail: format!(
-                    "untracked count drift: expected {}, got {}",
+                    "{label} untracked count drift: expected {}, got {}",
                     source.untracked_count, current.untracked_count
                 ),
             });
@@ -498,7 +562,7 @@ impl Engine {
         if source.untracked_sha256 != current.untracked_sha256 {
             return Err(EngineError::SourceDrift {
                 detail: format!(
-                    "untracked content drift: expected {:?}, got {:?}",
+                    "{label} untracked content drift: expected {:?}, got {:?}",
                     source.untracked_sha256, current.untracked_sha256
                 ),
             });
@@ -507,9 +571,22 @@ impl Engine {
         if source.submodule_state_sha256 != current.submodule_state_sha256 {
             return Err(EngineError::SourceDrift {
                 detail: format!(
-                    "submodule state drift: expected {:?}, got {:?}",
+                    "{label} submodule state drift: expected {:?}, got {:?}",
                     source.submodule_state_sha256, current.submodule_state_sha256
                 ),
+            });
+        }
+        if source.submodules != current.submodules {
+            return Err(EngineError::SourceDrift {
+                detail: format!(
+                    "{label} submodule commits drift: expected {:?}, got {:?}",
+                    source.submodules, current.submodules
+                ),
+            });
+        }
+        if source.worktree_state_sha256 != current.worktree_state_sha256 {
+            return Err(EngineError::SourceDrift {
+                detail: format!("{label} git worktree state drift"),
             });
         }
 
@@ -534,6 +611,8 @@ impl Engine {
 
         let request = ExecutionRequest {
             command: build_cmd.script.clone(),
+            argv: build_cmd.argv.clone(),
+            cpu_affinity: vec![],
             cwd,
             env: build_cmd
                 .env
@@ -574,6 +653,7 @@ impl Engine {
         stderr_path: PathBuf,
         run_id_str: &str,
         run_dir: &Path,
+        cpu_affinity: &[usize],
     ) -> ExecutionRequest {
         let cwd = self.resolve_cwd(&cmd.cwd);
         let env: std::collections::HashMap<String, String> = cmd
@@ -584,6 +664,8 @@ impl Engine {
 
         ExecutionRequest {
             command: cmd.script.clone(),
+            argv: cmd.argv.clone(),
+            cpu_affinity: cpu_affinity.to_vec(),
             cwd,
             env,
             stdout_path,
@@ -612,6 +694,7 @@ impl Engine {
         stage: &str,
         run_id_str: &str,
         recorder: &SpawnStatusRecorder<'_>,
+        cpu_affinity: &[usize],
     ) -> StepOutcome {
         let request = self.build_request(
             cmd,
@@ -619,6 +702,7 @@ impl Engine {
             paths.logs_dir.join(format!("{stage}.stderr.log")),
             run_id_str,
             paths.run_dir,
+            cpu_affinity,
         );
 
         let runner = NativeRunner::new();
@@ -652,6 +736,7 @@ impl Engine {
         plan: &ExperimentPlan,
         run_plan: &RunPlan,
         experiment_id: &str,
+        cpu_affinity: &[usize],
     ) -> Result<RunVerdict, EngineError> {
         let run_id = RunId::new();
         let run_id_str = run_id.to_string();
@@ -730,7 +815,7 @@ impl Engine {
             )?;
             recorder.set_stage(Some(stage.clone()));
 
-            match self.execute_step(cmd, &paths, &stage, &run_id_str, &recorder) {
+            match self.execute_step(cmd, &paths, &stage, &run_id_str, &recorder, cpu_affinity) {
                 StepOutcome::Succeeded => {}
                 StepOutcome::Failed {
                     exit_status: failed_status,
@@ -758,7 +843,14 @@ impl Engine {
                 )?;
                 recorder.set_stage(Some(stage.clone()));
 
-                match self.execute_step(&run_plan.command, &paths, &stage, &run_id_str, &recorder) {
+                match self.execute_step(
+                    &run_plan.command,
+                    &paths,
+                    &stage,
+                    &run_id_str,
+                    &recorder,
+                    cpu_affinity,
+                ) {
                     StepOutcome::Succeeded => {}
                     StepOutcome::Failed {
                         exit_status: failed_status,
@@ -795,6 +887,7 @@ impl Engine {
                 measured_stderr.clone(),
                 &run_id_str,
                 &run_dir,
+                cpu_affinity,
             );
 
             let runner = NativeRunner::new();
@@ -851,7 +944,13 @@ impl Engine {
             }
 
             if !plan.capture.files.is_empty() {
-                match declare_artifacts(&plan.capture.files, &run_dir, &run_dir, &artifacts_dir) {
+                match declare_artifacts_with_limit(
+                    &plan.capture.files,
+                    &run_dir,
+                    &run_dir,
+                    &artifacts_dir,
+                    256 * 1024 * 1024,
+                ) {
                     Ok(manifest) => artifacts = manifest.artifacts,
                     Err(e) => {
                         stage_errors.push(format!("capture artifacts failed: {e}"));
@@ -870,7 +969,13 @@ impl Engine {
                     path: PathBuf::from("stdout.log"),
                     media_type: None,
                 }];
-                match declare_artifacts(&request, &run_dir, &run_dir, &artifacts_dir) {
+                match declare_artifacts_with_limit(
+                    &request,
+                    &run_dir,
+                    &run_dir,
+                    &artifacts_dir,
+                    64 * 1024 * 1024,
+                ) {
                     Ok(mut manifest) => {
                         if let Some(a) = manifest.artifacts.remove("stdout.log") {
                             artifacts.insert("stdout.log".to_string(), a);
@@ -892,7 +997,13 @@ impl Engine {
                     path: PathBuf::from("stderr.log"),
                     media_type: None,
                 }];
-                match declare_artifacts(&request, &run_dir, &run_dir, &artifacts_dir) {
+                match declare_artifacts_with_limit(
+                    &request,
+                    &run_dir,
+                    &run_dir,
+                    &artifacts_dir,
+                    64 * 1024 * 1024,
+                ) {
                     Ok(mut manifest) => {
                         if let Some(a) = manifest.artifacts.remove("stderr.log") {
                             artifacts.insert("stderr.log".to_string(), a);
@@ -922,7 +1033,7 @@ impl Engine {
             )?;
             recorder.set_stage(Some(stage.clone()));
 
-            match self.execute_step(cmd, &paths, &stage, &run_id_str, &recorder) {
+            match self.execute_step(cmd, &paths, &stage, &run_id_str, &recorder, cpu_affinity) {
                 StepOutcome::Succeeded => {}
                 StepOutcome::Failed {
                     exit_status: failed_status,

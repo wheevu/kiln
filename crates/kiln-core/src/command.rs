@@ -10,6 +10,9 @@ use std::path::PathBuf;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CommandTemplate {
     pub script: String,
+    /// Exact executable and arguments. Empty means `script` runs through the shell.
+    #[serde(default)]
+    pub argv: Vec<String>,
     pub cwd: PathBuf,
     pub timeout_ms: u64,
     pub env: BTreeMap<String, String>,
@@ -22,6 +25,9 @@ pub struct CommandTemplate {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ResolvedCommand {
     pub script: String,
+    /// Exact executable and arguments. Empty means `script` runs through the shell.
+    #[serde(default)]
+    pub argv: Vec<String>,
     pub cwd: PathBuf,
     pub timeout_ms: u64,
     pub env: BTreeMap<String, String>,
@@ -35,6 +41,7 @@ mod tests {
     fn command_template_roundtrip() {
         let cmd = CommandTemplate {
             script: "make bench".to_string(),
+            argv: vec![],
             cwd: PathBuf::from("/tmp/build"),
             timeout_ms: 30_000,
             env: BTreeMap::from([
@@ -51,6 +58,7 @@ mod tests {
     fn resolved_command_roundtrip() {
         let cmd = ResolvedCommand {
             script: "cargo test".to_string(),
+            argv: vec![],
             cwd: PathBuf::from("."),
             timeout_ms: 60_000,
             env: BTreeMap::new(),
@@ -64,6 +72,7 @@ mod tests {
     fn resolved_command_no_brace_placeholders() {
         let cmd = ResolvedCommand {
             script: "echo hello".to_string(),
+            argv: vec![],
             cwd: PathBuf::from("/"),
             timeout_ms: 1000,
             env: BTreeMap::new(),

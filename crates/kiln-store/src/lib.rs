@@ -747,73 +747,177 @@ impl Store {
                 id: experiment_id.to_string(),
             });
         }
-        let manifest_path = self.campaign_manifest_path(experiment_id);
-        let manifest: Manifest = read_json(&manifest_path)?;
+        verify_campaign_dir(&campaign_dir)
+    }
 
-        // Validate manifest paths are normalized and no traversal or absolute paths
-        let mut seen = std::collections::HashSet::new();
-        for entry in &manifest.entries {
-            if entry.path.contains("..")
-                || entry.path.starts_with('/')
-                || entry.path.starts_with('\\')
-                || Path::new(&entry.path).is_absolute()
-            {
-                return Err(StoreError::InvalidManifestPath {
-                    path: entry.path.clone(),
-                });
-            }
-            if !seen.insert(&entry.path) {
-                return Err(StoreError::InvalidManifestPath {
-                    path: entry.path.clone(),
-                });
-            }
+    /// Copy a verified campaign into a new directory bundle.
+    pub fn export_campaign(
+        &self,
+        experiment_id: &str,
+        destination: &Path,
+    ) -> Result<(), StoreError> {
+        let report = self.verify_manifest(experiment_id)?;
+        if !report.is_ok() {
+            return Err(StoreError::InvalidManifestPath {
+                path: "campaign manifest does not verify".to_string(),
+            });
         }
-
-        let actual = collect_manifest(&campaign_dir)?;
-        let mut expected_map: BTreeMap<String, &ManifestEntry> = BTreeMap::new();
-        for e in &manifest.entries {
-            expected_map.insert(e.path.clone(), e);
+        if destination.exists() {
+            return Err(StoreError::AlreadyExists {
+                path: destination.to_path_buf(),
+            });
         }
-        let mut actual_map: BTreeMap<String, &ManifestEntry> = BTreeMap::new();
-        for e in &actual.entries {
-            actual_map.insert(e.path.clone(), e);
+        copy_tree(&self.campaign_dir(experiment_id), destination)
+    }
+
+    /// Import a verified directory bundle without changing its evidence.
+    pub fn import_campaign(&self, experiment_id: &str, source: &Path) -> Result<(), StoreError> {
+        Self::validate_id(experiment_id)?;
+        let report = verify_campaign_dir(source)?;
+        if !report.is_ok() {
+            return Err(StoreError::InvalidManifestPath {
+                path: "bundle manifest does not verify".to_string(),
+            });
         }
+        let destination = self.campaign_dir(experiment_id);
+        if destination.exists() {
+            return Err(StoreError::AlreadyExists { path: destination });
+        }
+        fs::create_dir_all(self.experiments_dir()).map_err(|source_error| StoreError::Io {
+            path: self.experiments_dir(),
+            source: source_error,
+        })?;
+        let staging = self
+            .experiments_dir()
+            .join(format!(".import-{experiment_id}-{}", std::process::id()));
+        if staging.exists() {
+            return Err(StoreError::AlreadyExists { path: staging });
+        }
+        if let Err(error) = copy_tree(source, &staging) {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(error);
+        }
+        if let Err(source_error) = fs::rename(&staging, &destination) {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(StoreError::Io {
+                path: destination,
+                source: source_error,
+            });
+        }
+        Ok(())
+    }
+}
 
-        let mut missing = Vec::new();
-        let mut extra = Vec::new();
-        let mut size_mismatch = Vec::new();
-        let mut hash_mismatch = Vec::new();
+fn verify_campaign_dir(campaign_dir: &Path) -> Result<VerifyReport, StoreError> {
+    let manifest_path = campaign_dir.join("manifest.json");
+    let manifest: Manifest = read_json(&manifest_path)?;
 
-        for (path, expected) in &expected_map {
-            match actual_map.get(path) {
-                None => missing.push(path.clone()),
-                Some(actual_entry) => {
-                    if expected.size != actual_entry.size {
-                        size_mismatch.push(path.clone());
-                    } else if expected.sha256 != actual_entry.sha256 {
-                        hash_mismatch.push(path.clone());
-                    }
+    // Validate manifest paths are normalized and no traversal or absolute paths
+    let mut seen = std::collections::HashSet::new();
+    for entry in &manifest.entries {
+        if entry.path.contains("..")
+            || entry.path.starts_with('/')
+            || entry.path.starts_with('\\')
+            || Path::new(&entry.path).is_absolute()
+        {
+            return Err(StoreError::InvalidManifestPath {
+                path: entry.path.clone(),
+            });
+        }
+        if !seen.insert(&entry.path) {
+            return Err(StoreError::InvalidManifestPath {
+                path: entry.path.clone(),
+            });
+        }
+    }
+
+    let actual = collect_manifest(&campaign_dir)?;
+    let mut expected_map: BTreeMap<String, &ManifestEntry> = BTreeMap::new();
+    for e in &manifest.entries {
+        expected_map.insert(e.path.clone(), e);
+    }
+    let mut actual_map: BTreeMap<String, &ManifestEntry> = BTreeMap::new();
+    for e in &actual.entries {
+        actual_map.insert(e.path.clone(), e);
+    }
+
+    let mut missing = Vec::new();
+    let mut extra = Vec::new();
+    let mut size_mismatch = Vec::new();
+    let mut hash_mismatch = Vec::new();
+
+    for (path, expected) in &expected_map {
+        match actual_map.get(path) {
+            None => missing.push(path.clone()),
+            Some(actual_entry) => {
+                if expected.size != actual_entry.size {
+                    size_mismatch.push(path.clone());
+                } else if expected.sha256 != actual_entry.sha256 {
+                    hash_mismatch.push(path.clone());
                 }
             }
         }
-        for path in actual_map.keys() {
-            if !expected_map.contains_key(path) {
-                extra.push(path.clone());
-            }
-        }
-
-        missing.sort();
-        extra.sort();
-        size_mismatch.sort();
-        hash_mismatch.sort();
-
-        Ok(VerifyReport {
-            missing,
-            extra,
-            size_mismatch,
-            hash_mismatch,
-        })
     }
+    for path in actual_map.keys() {
+        if !expected_map.contains_key(path) {
+            extra.push(path.clone());
+        }
+    }
+
+    missing.sort();
+    extra.sort();
+    size_mismatch.sort();
+    hash_mismatch.sort();
+
+    Ok(VerifyReport {
+        missing,
+        extra,
+        size_mismatch,
+        hash_mismatch,
+    })
+}
+
+fn copy_tree(source: &Path, destination: &Path) -> Result<(), StoreError> {
+    if !source.is_dir() {
+        return Err(StoreError::Io {
+            path: source.to_path_buf(),
+            source: std::io::Error::new(std::io::ErrorKind::NotFound, "bundle is not a directory"),
+        });
+    }
+    for entry in WalkDir::new(source).follow_links(false) {
+        let entry = entry.map_err(|error| StoreError::Io {
+            path: source.to_path_buf(),
+            source: std::io::Error::other(error.to_string()),
+        })?;
+        let path = entry.path();
+        let relative = path
+            .strip_prefix(source)
+            .map_err(|_| StoreError::InvalidManifestPath {
+                path: path.display().to_string(),
+            })?;
+        let target = destination.join(relative);
+        let metadata = fs::symlink_metadata(path).map_err(|source_error| StoreError::Io {
+            path: path.to_path_buf(),
+            source: source_error,
+        })?;
+        if metadata.file_type().is_symlink() {
+            return Err(StoreError::SymlinkRejected {
+                path: relative.to_path_buf(),
+            });
+        }
+        if metadata.is_dir() {
+            fs::create_dir_all(&target).map_err(|source_error| StoreError::Io {
+                path: target,
+                source: source_error,
+            })?;
+        } else if metadata.is_file() {
+            fs::copy(path, &target).map_err(|source_error| StoreError::Io {
+                path: target,
+                source: source_error,
+            })?;
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1108,6 +1212,32 @@ fn collect_manifest(campaign_dir: &Path) -> Result<Manifest, StoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_and_import_preserve_verified_campaign_bytes() {
+        let source_root = tempfile::tempdir().unwrap();
+        let source = Store::new(source_root.path());
+        source.create_campaign("exp-bundle").unwrap();
+        fs::write(
+            source.campaign_dir("exp-bundle").join("evidence.txt"),
+            b"immutable evidence",
+        )
+        .unwrap();
+        source.generate_and_write_manifest("exp-bundle").unwrap();
+
+        let bundle_parent = tempfile::tempdir().unwrap();
+        let bundle = bundle_parent.path().join("exp-bundle");
+        source.export_campaign("exp-bundle", &bundle).unwrap();
+
+        let target_root = tempfile::tempdir().unwrap();
+        let target = Store::new(target_root.path());
+        target.import_campaign("exp-bundle", &bundle).unwrap();
+        assert!(target.verify_manifest("exp-bundle").unwrap().is_ok());
+        assert_eq!(
+            fs::read(target.campaign_dir("exp-bundle").join("evidence.txt")).unwrap(),
+            b"immutable evidence"
+        );
+    }
     use serde_json::json;
     use std::fs;
     use tempfile::TempDir;

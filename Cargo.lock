@@ -449,8 +449,10 @@ dependencies = [
 name = "kiln-capture"
 version = "0.1.0"
 dependencies = [
+ "fs2",
  "hex",
  "kiln-core",
+ "serde",
  "serde_json",
  "sha2",
  "tempfile",

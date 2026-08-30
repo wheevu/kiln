@@ -15,6 +15,12 @@ pub struct ExecutionRequest {
     /// The command string to execute.
     pub command: String,
 
+    /// Exact executable and arguments. Empty means `command` runs through `/bin/sh -c`.
+    pub argv: Vec<String>,
+
+    /// Linux logical CPUs assigned before the handshaken command is released.
+    pub cpu_affinity: Vec<usize>,
+
     /// Working directory for the child process.
     pub cwd: PathBuf,
 

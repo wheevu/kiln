@@ -9,6 +9,13 @@ use crate::id::{ExperimentId, RunPlanId};
 use crate::parameter::Parameters;
 use crate::seed::SeedSet;
 
+/// A named repository participating in a cross-repository campaign.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DependencyRevision {
+    pub path: std::path::PathBuf,
+    pub git: GitState,
+}
+
 /// A fully resolved experiment plan ready for execution.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ExperimentPlan {
@@ -18,10 +25,20 @@ pub struct ExperimentPlan {
     pub spec_hash: String,
     pub experiment_seed: u64,
     pub source_revision: Option<GitState>,
+    #[serde(default)]
+    pub dependencies: std::collections::BTreeMap<String, DependencyRevision>,
     pub build: Option<ResolvedCommand>,
     pub runs: Vec<RunPlan>,
     pub capture: CapturePlan,
+    #[serde(default = "default_parallelism")]
+    pub parallelism: u32,
+    #[serde(default)]
+    pub cpu_sets: Vec<Vec<usize>>,
     pub exclusive_machine: bool,
+}
+
+fn default_parallelism() -> u32 {
+    1
 }
 
 /// A single run within an experiment plan.
@@ -65,6 +82,7 @@ mod tests {
             warmup: 2,
             command: ResolvedCommand {
                 script: "echo hello".to_string(),
+                argv: vec![],
                 cwd: PathBuf::from("."),
                 timeout_ms: 5000,
                 env: BTreeMap::new(),
@@ -79,6 +97,7 @@ mod tests {
             spec_hash: "abc123".to_string(),
             experiment_seed: 42,
             source_revision: None,
+            dependencies: BTreeMap::new(),
             build: None,
             runs: vec![run_plan],
             capture: CapturePlan {
@@ -89,6 +108,8 @@ mod tests {
                 metric_source: MetricSource::None,
                 files: vec![],
             },
+            parallelism: 1,
+            cpu_sets: vec![],
             exclusive_machine: false,
         }
     }
@@ -123,6 +144,8 @@ mod tests {
             untracked_count: 0,
             untracked_sha256: None,
             submodule_state_sha256: None,
+            submodules: BTreeMap::new(),
+            worktree_state_sha256: None,
         });
         let json = serde_json::to_string(&plan).unwrap();
         let parsed: ExperimentPlan = serde_json::from_str(&json).unwrap();

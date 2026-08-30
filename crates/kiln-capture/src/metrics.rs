@@ -31,20 +31,30 @@ fn parse_metric_value(
         serde_json::Value::Bool(b) => Ok((MetricValue::Boolean(*b), None, None)),
         serde_json::Value::String(s) => Ok((MetricValue::String(s.clone()), None, None)),
         serde_json::Value::Object(map) => {
+            for key in map.keys() {
+                if !matches!(key.as_str(), "value" | "unit" | "aggregation") {
+                    return Err(CaptureError::MetricInvalidValue {
+                        name: name.to_string(),
+                        detail: format!("unknown object key '{key}'"),
+                    });
+                }
+            }
             let value_raw = map
                 .get("value")
                 .ok_or_else(|| CaptureError::MetricMissingKey {
                     name: name.to_string(),
                     key: "value".to_string(),
                 })?;
-            let unit = map
-                .get("unit")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            let aggregation = map
-                .get("aggregation")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
+            let unit = optional_string(map, name, "unit")?;
+            let aggregation = optional_string(map, name, "aggregation")?;
+            if let Some(value) = aggregation.as_deref()
+                && !valid_aggregation(value)
+            {
+                return Err(CaptureError::MetricInvalidValue {
+                    name: name.to_string(),
+                    detail: format!("unsupported aggregation '{value}'"),
+                });
+            }
 
             match value_raw {
                 serde_json::Value::Number(n) => {
@@ -82,6 +92,32 @@ fn parse_metric_value(
             })
         }
     }
+}
+
+fn optional_string(
+    map: &serde_json::Map<String, serde_json::Value>,
+    metric: &str,
+    key: &str,
+) -> Result<Option<String>, CaptureError> {
+    match map.get(key) {
+        None => Ok(None),
+        Some(serde_json::Value::String(value)) if !value.trim().is_empty() => {
+            Ok(Some(value.clone()))
+        }
+        Some(_) => Err(CaptureError::MetricInvalidValue {
+            name: metric.to_string(),
+            detail: format!("'{key}' must be a non-empty string"),
+        }),
+    }
+}
+
+fn valid_aggregation(value: &str) -> bool {
+    matches!(
+        value,
+        "mean" | "median" | "sum" | "min" | "max" | "count" | "percentile"
+    ) || value
+        .strip_prefix('p')
+        .is_some_and(|digits| !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()))
 }
 
 /// Extract metrics from stdout JSON output.
@@ -266,6 +302,29 @@ mod tests {
         assert!(matches!(
             err,
             CaptureError::MetricMissingKey { .. } | CaptureError::MetricInvalidValue { .. }
+        ));
+    }
+
+    #[test]
+    fn rejects_unknown_metric_object_keys_and_aggregation() {
+        let tmp = TempDir::new().unwrap();
+        let f = tmp.path().join("stdout.json");
+        write_json(
+            &f,
+            r#"{"kiln_metrics":{"latency":{"value":1,"unit":"ms","extra":true}}}"#,
+        );
+        assert!(matches!(
+            extract_stdout_json(&f),
+            Err(CaptureError::MetricInvalidValue { .. })
+        ));
+
+        write_json(
+            &f,
+            r#"{"kiln_metrics":{"latency":{"value":1,"aggregation":"average-p99"}}}"#,
+        );
+        assert!(matches!(
+            extract_stdout_json(&f),
+            Err(CaptureError::MetricInvalidValue { .. })
         ));
     }
 }

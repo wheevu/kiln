@@ -13,8 +13,20 @@ pub enum SpecError {
     #[error("experiment name is empty")]
     EmptyName,
 
+    #[error("dependency names and paths must not be empty")]
+    InvalidDependency,
+
+    #[error("captured dependency provenance does not match the declared dependency map")]
+    DependencyProvenanceMismatch,
+
     #[error("run command is empty")]
     EmptyCommand,
+
+    #[error("set exactly one of run.command or run.argv")]
+    AmbiguousRunCommand,
+
+    #[error("run.argv must contain a non-empty executable and no empty arguments")]
+    InvalidArgv,
 
     #[error("matrix dimension '{name}' has no values")]
     EmptyDimension { name: String },
@@ -39,8 +51,23 @@ pub enum SpecError {
     #[error("unsupported metric source: '{0}'")]
     UnsupportedMetricSource(String),
 
-    #[error("parallelism must be 1 (v0.1 limitation), got {got}")]
-    NonUnitParallelism { got: u32 },
+    #[error("parallelism must be at least 1")]
+    ZeroParallelism,
+
+    #[error("parallel execution requires exactly {parallelism} non-empty cpu_sets, got {got}")]
+    CpuSetCount { parallelism: u32, got: usize },
+
+    #[error("CPU {cpu} appears in more than one worker cpu_set")]
+    CpuSetOverlap { cpu: usize },
+
+    #[error("unknown machine_mode '{0}' (expected warm or cold)")]
+    MachineMode(String),
+
+    #[error("cold machine mode requires exclusive_machine=true, parallelism=1, and warmup=0")]
+    InvalidColdMode,
+
+    #[error("unknown execution order '{0}' (expected plan, alternating, or seeded-random)")]
+    ExecutionOrder(String),
 
     #[error("filter references unknown dimension '{0}'")]
     UnknownDimension(String),

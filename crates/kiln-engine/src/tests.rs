@@ -57,6 +57,7 @@ fn make_plan(tmp: &TempDir, name: &str, commands: Vec<&str>) -> ExperimentPlan {
                 warmup: 0,
                 command: ResolvedCommand {
                     script: cmd.to_string(),
+                    argv: vec![],
                     cwd: tmp.path().to_path_buf(),
                     timeout_ms: 10_000,
                     env: BTreeMap::new(),
@@ -73,6 +74,7 @@ fn make_plan(tmp: &TempDir, name: &str, commands: Vec<&str>) -> ExperimentPlan {
         spec_hash: "test-hash".to_string(),
         experiment_seed: 42,
         source_revision: None,
+        dependencies: BTreeMap::new(),
         build: None,
         runs,
         capture: CapturePlan {
@@ -83,6 +85,8 @@ fn make_plan(tmp: &TempDir, name: &str, commands: Vec<&str>) -> ExperimentPlan {
             metric_source: MetricSource::None,
             files: vec![],
         },
+        parallelism: 1,
+        cpu_sets: vec![],
         exclusive_machine: false,
     }
 }
@@ -110,6 +114,37 @@ fn successful_matrix_plan() {
 }
 
 #[test]
+fn bounded_parallel_runs_overlap_without_timing_assumptions() {
+    let tmp = TempDir::new().unwrap();
+    let engine = Engine::new(tmp.path());
+    let first = tmp.path().join("first-ready");
+    let second = tmp.path().join("second-ready");
+    let wait_for_peer = |mine: &std::path::Path, peer: &std::path::Path| {
+        format!(
+            "touch '{}'; for _ in $(seq 1 200); do [ -e '{}' ] && exit 0; sleep 0.01; done; exit 1",
+            mine.display(),
+            peer.display()
+        )
+    };
+    let first_command = wait_for_peer(&first, &second);
+    let second_command = wait_for_peer(&second, &first);
+    let mut plan = make_plan(
+        &tmp,
+        "parallel",
+        vec![first_command.as_str(), second_command.as_str()],
+    );
+    plan.parallelism = 2;
+    plan.capture.environment = false;
+    // The spec layer requires explicit CPU sets. This engine-level test leaves
+    // them empty so it remains portable on macOS, where affinity is unsupported.
+    plan.cpu_sets.clear();
+
+    let result = engine.run(&plan, "").unwrap();
+
+    assert_eq!(result.completed_runs, 2);
+}
+
+#[test]
 fn setup_warmup_teardown_ordering() {
     let tmp = TempDir::new().unwrap();
     let engine = Engine::new(tmp.path());
@@ -123,6 +158,7 @@ fn setup_warmup_teardown_ordering() {
         spec_hash: "order-hash".to_string(),
         experiment_seed: 42,
         source_revision: None,
+        dependencies: BTreeMap::new(),
         build: None,
         runs: vec![RunPlan {
             run_plan_id: RunPlanId::new(),
@@ -136,6 +172,7 @@ fn setup_warmup_teardown_ordering() {
             },
             setup: vec![ResolvedCommand {
                 script: format!("echo setup >> {of}"),
+                argv: vec![],
                 cwd: tmp.path().to_path_buf(),
                 timeout_ms: 5000,
                 env: BTreeMap::new(),
@@ -143,12 +180,14 @@ fn setup_warmup_teardown_ordering() {
             warmup: 2,
             command: ResolvedCommand {
                 script: format!("echo measured >> {of}"),
+                argv: vec![],
                 cwd: tmp.path().to_path_buf(),
                 timeout_ms: 5000,
                 env: BTreeMap::new(),
             },
             teardown: vec![ResolvedCommand {
                 script: format!("echo teardown >> {of}"),
+                argv: vec![],
                 cwd: tmp.path().to_path_buf(),
                 timeout_ms: 5000,
                 env: BTreeMap::new(),
@@ -162,6 +201,8 @@ fn setup_warmup_teardown_ordering() {
             metric_source: MetricSource::None,
             files: vec![],
         },
+        parallelism: 1,
+        cpu_sets: vec![],
         exclusive_machine: false,
     };
 
@@ -187,6 +228,7 @@ fn timeout_run() {
         spec_hash: "timeout-hash".to_string(),
         experiment_seed: 42,
         source_revision: None,
+        dependencies: BTreeMap::new(),
         build: None,
         runs: vec![RunPlan {
             run_plan_id: RunPlanId::new(),
@@ -202,6 +244,7 @@ fn timeout_run() {
             warmup: 0,
             command: ResolvedCommand {
                 script: "sleep 60".to_string(),
+                argv: vec![],
                 cwd: tmp.path().to_path_buf(),
                 timeout_ms: 200,
                 env: BTreeMap::new(),
@@ -216,6 +259,8 @@ fn timeout_run() {
             metric_source: MetricSource::None,
             files: vec![],
         },
+        parallelism: 1,
+        cpu_sets: vec![],
         exclusive_machine: false,
     };
     let result = engine.run(&plan, "").unwrap();
@@ -312,6 +357,8 @@ fn initial_source_drift_does_not_create_campaign() {
         untracked_count: 0,
         untracked_sha256: None,
         submodule_state_sha256: None,
+        submodules: std::collections::BTreeMap::new(),
+        worktree_state_sha256: None,
     };
     let plan = ExperimentPlan {
         schema: "kiln/v1".to_string(),
@@ -320,8 +367,10 @@ fn initial_source_drift_does_not_create_campaign() {
         spec_hash: "drift-hash".to_string(),
         experiment_seed: 42,
         source_revision: Some(source),
+        dependencies: BTreeMap::new(),
         build: Some(ResolvedCommand {
             script: "echo build".to_string(),
+            argv: vec![],
             cwd: tmp.path().to_path_buf(),
             timeout_ms: 5000,
             env: BTreeMap::new(),
@@ -340,6 +389,7 @@ fn initial_source_drift_does_not_create_campaign() {
             warmup: 0,
             command: ResolvedCommand {
                 script: "echo ok".to_string(),
+                argv: vec![],
                 cwd: tmp.path().to_path_buf(),
                 timeout_ms: 5000,
                 env: BTreeMap::new(),
@@ -354,6 +404,8 @@ fn initial_source_drift_does_not_create_campaign() {
             metric_source: MetricSource::None,
             files: vec![],
         },
+        parallelism: 1,
+        cpu_sets: vec![],
         exclusive_machine: false,
     };
 
@@ -363,6 +415,32 @@ fn initial_source_drift_does_not_create_campaign() {
 
     let eid_str = plan.experiment_id.to_string();
     assert!(!engine.store.campaign_dir(&eid_str).exists());
+}
+
+#[test]
+fn dependency_drift_does_not_create_campaign() {
+    let root = TempDir::new().unwrap();
+    let dependency = TempDir::new().unwrap();
+    git_init(&dependency);
+    let mut plan = make_plan(&root, "dependency-drift", vec!["true"]);
+    plan.dependencies.insert(
+        "target".to_string(),
+        DependencyRevision {
+            path: dependency.path().to_path_buf(),
+            git: kiln_capture::capture_git(dependency.path()).unwrap(),
+        },
+    );
+    fs::write(dependency.path().join("new-untracked-file"), b"drift").unwrap();
+
+    let engine = Engine::new(root.path());
+    let error = engine.run(&plan, "").unwrap_err();
+    assert!(matches!(error, EngineError::SourceDrift { .. }));
+    assert!(
+        !engine
+            .store
+            .campaign_dir(&plan.experiment_id.to_string())
+            .exists()
+    );
 }
 
 #[test]
@@ -415,6 +493,7 @@ fn setup_failure_still_runs_teardown_and_commits_record() {
         spec_hash: "hash".to_string(),
         experiment_seed: 42,
         source_revision: None,
+        dependencies: BTreeMap::new(),
         build: None,
         runs: vec![RunPlan {
             run_plan_id: RunPlanId::new(),
@@ -428,6 +507,7 @@ fn setup_failure_still_runs_teardown_and_commits_record() {
             },
             setup: vec![ResolvedCommand {
                 script: "exit 3".to_string(),
+                argv: vec![],
                 cwd: tmp.path().to_path_buf(),
                 timeout_ms: 5000,
                 env: BTreeMap::new(),
@@ -435,12 +515,14 @@ fn setup_failure_still_runs_teardown_and_commits_record() {
             warmup: 0,
             command: ResolvedCommand {
                 script: "echo measured".to_string(),
+                argv: vec![],
                 cwd: tmp.path().to_path_buf(),
                 timeout_ms: 5000,
                 env: BTreeMap::new(),
             },
             teardown: vec![ResolvedCommand {
                 script: format!("echo teardown >> {mk}"),
+                argv: vec![],
                 cwd: tmp.path().to_path_buf(),
                 timeout_ms: 5000,
                 env: BTreeMap::new(),
@@ -454,6 +536,8 @@ fn setup_failure_still_runs_teardown_and_commits_record() {
             metric_source: MetricSource::None,
             files: vec![],
         },
+        parallelism: 1,
+        cpu_sets: vec![],
         exclusive_machine: false,
     };
 
@@ -495,6 +579,7 @@ fn warmup_failure_still_runs_teardown() {
         spec_hash: "hash".to_string(),
         experiment_seed: 42,
         source_revision: None,
+        dependencies: BTreeMap::new(),
         build: None,
         runs: vec![RunPlan {
             run_plan_id: RunPlanId::new(),
@@ -510,12 +595,14 @@ fn warmup_failure_still_runs_teardown() {
             warmup: 2,
             command: ResolvedCommand {
                 script: "exit 4".to_string(),
+                argv: vec![],
                 cwd: tmp.path().to_path_buf(),
                 timeout_ms: 5000,
                 env: BTreeMap::new(),
             },
             teardown: vec![ResolvedCommand {
                 script: format!("echo teardown >> {mk}"),
+                argv: vec![],
                 cwd: tmp.path().to_path_buf(),
                 timeout_ms: 5000,
                 env: BTreeMap::new(),
@@ -529,6 +616,8 @@ fn warmup_failure_still_runs_teardown() {
             metric_source: MetricSource::None,
             files: vec![],
         },
+        parallelism: 1,
+        cpu_sets: vec![],
         exclusive_machine: false,
     };
 
@@ -558,6 +647,7 @@ fn measured_spawn_error_commits_failed_record_then_teardown() {
         spec_hash: "hash".to_string(),
         experiment_seed: 42,
         source_revision: None,
+        dependencies: BTreeMap::new(),
         build: None,
         runs: vec![RunPlan {
             run_plan_id: RunPlanId::new(),
@@ -573,6 +663,7 @@ fn measured_spawn_error_commits_failed_record_then_teardown() {
             warmup: 0,
             command: ResolvedCommand {
                 script: "echo unreachable".to_string(),
+                argv: vec![],
                 // Nonexistent cwd makes the runner fail before spawn.
                 cwd: tmp.path().join("does-not-exist"),
                 timeout_ms: 5000,
@@ -580,6 +671,7 @@ fn measured_spawn_error_commits_failed_record_then_teardown() {
             },
             teardown: vec![ResolvedCommand {
                 script: format!("echo teardown >> {mk}"),
+                argv: vec![],
                 cwd: tmp.path().to_path_buf(),
                 timeout_ms: 5000,
                 env: BTreeMap::new(),
@@ -593,6 +685,8 @@ fn measured_spawn_error_commits_failed_record_then_teardown() {
             metric_source: MetricSource::None,
             files: vec![],
         },
+        parallelism: 1,
+        cpu_sets: vec![],
         exclusive_machine: false,
     };
 
@@ -635,6 +729,7 @@ fn duration_covers_measured_execution_only() {
         spec_hash: "hash".to_string(),
         experiment_seed: 42,
         source_revision: None,
+        dependencies: BTreeMap::new(),
         build: None,
         runs: vec![RunPlan {
             run_plan_id: RunPlanId::new(),
@@ -648,6 +743,7 @@ fn duration_covers_measured_execution_only() {
             },
             setup: vec![ResolvedCommand {
                 script: "sleep 0.3".to_string(),
+                argv: vec![],
                 cwd: tmp.path().to_path_buf(),
                 timeout_ms: 10_000,
                 env: BTreeMap::new(),
@@ -655,12 +751,14 @@ fn duration_covers_measured_execution_only() {
             warmup: 0,
             command: ResolvedCommand {
                 script: "sleep 0.3".to_string(),
+                argv: vec![],
                 cwd: tmp.path().to_path_buf(),
                 timeout_ms: 10_000,
                 env: BTreeMap::new(),
             },
             teardown: vec![ResolvedCommand {
                 script: "sleep 0.3".to_string(),
+                argv: vec![],
                 cwd: tmp.path().to_path_buf(),
                 timeout_ms: 10_000,
                 env: BTreeMap::new(),
@@ -674,6 +772,8 @@ fn duration_covers_measured_execution_only() {
             metric_source: MetricSource::None,
             files: vec![],
         },
+        parallelism: 1,
+        cpu_sets: vec![],
         exclusive_machine: false,
     };
 
@@ -728,6 +828,8 @@ fn resume_recovers_nonterminal_status_with_dead_process_group() {
     // A process group from an already-reaped child: definitely dead.
     let probe = ExecutionRequest {
         command: "true".to_string(),
+        argv: vec![],
+        cpu_affinity: vec![],
         cwd: tmp.path().to_path_buf(),
         env: std::collections::HashMap::new(),
         stdout_path: tmp.path().join("probe.out"),
@@ -848,6 +950,8 @@ fn source_drift_block() {
         untracked_count: 0,
         untracked_sha256: None,
         submodule_state_sha256: None,
+        submodules: std::collections::BTreeMap::new(),
+        worktree_state_sha256: None,
     };
     let plan = ExperimentPlan {
         schema: "kiln/v1".to_string(),
@@ -856,6 +960,7 @@ fn source_drift_block() {
         spec_hash: "drift-hash".to_string(),
         experiment_seed: 42,
         source_revision: Some(source),
+        dependencies: BTreeMap::new(),
         build: None,
         runs: vec![RunPlan {
             run_plan_id: RunPlanId::new(),
@@ -871,6 +976,7 @@ fn source_drift_block() {
             warmup: 0,
             command: ResolvedCommand {
                 script: "echo ok".to_string(),
+                argv: vec![],
                 cwd: tmp.path().to_path_buf(),
                 timeout_ms: 5000,
                 env: BTreeMap::new(),
@@ -885,6 +991,8 @@ fn source_drift_block() {
             metric_source: MetricSource::None,
             files: vec![],
         },
+        parallelism: 1,
+        cpu_sets: vec![],
         exclusive_machine: false,
     };
     let result = engine.run(&plan, "");
@@ -1008,6 +1116,7 @@ fn stdout_capture_symlink_fails_closed_and_outside_target_untouched() {
         // Park a symlink at the capture destination before the measured
         // command runs; the copy must never follow it.
         script: format!("ln -s '{victim_path}' \"$KILN_RUN_DIR/artifacts/stdout.log\""),
+        argv: vec![],
         cwd: tmp.path().to_path_buf(),
         timeout_ms: 5000,
         env: BTreeMap::new(),
@@ -1016,6 +1125,7 @@ fn stdout_capture_symlink_fails_closed_and_outside_target_untouched() {
         // Remove the planted link so campaign finalization (whose manifest
         // walk rejects any symlink) can still certify the store.
         script: "rm -f \"$KILN_RUN_DIR/artifacts/stdout.log\"".to_string(),
+        argv: vec![],
         cwd: tmp.path().to_path_buf(),
         timeout_ms: 5000,
         env: BTreeMap::new(),
@@ -1059,12 +1169,14 @@ fn stderr_capture_symlink_fails_closed() {
     plan.capture.stderr = true;
     plan.runs[0].setup = vec![ResolvedCommand {
         script: format!("ln -s '{victim_path}' \"$KILN_RUN_DIR/artifacts/stderr.log\""),
+        argv: vec![],
         cwd: tmp.path().to_path_buf(),
         timeout_ms: 5000,
         env: BTreeMap::new(),
     }];
     plan.runs[0].teardown = vec![ResolvedCommand {
         script: "rm -f \"$KILN_RUN_DIR/artifacts/stderr.log\"".to_string(),
+        argv: vec![],
         cwd: tmp.path().to_path_buf(),
         timeout_ms: 5000,
         env: BTreeMap::new(),
@@ -1200,6 +1312,8 @@ fn resume_recovers_dead_launcher_without_status_pgid_and_cleans_launch_pid() {
     // A process group from an already-reaped child: definitely dead.
     let probe = ExecutionRequest {
         command: "true".to_string(),
+        argv: vec![],
+        cpu_affinity: vec![],
         cwd: tmp.path().to_path_buf(),
         env: std::collections::HashMap::new(),
         stdout_path: tmp.path().join("probe.out"),

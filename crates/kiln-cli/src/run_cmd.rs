@@ -23,9 +23,11 @@ pub fn execute(global: &GlobalArgs, args: RunArgs) -> Result<(), CommandError> {
 
     let spec = kiln_spec::load_str(&input).map_err(CommandError::input)?;
     let git_state = crate::plan_git_capture(spec.capture.git, &root)?;
+    let dependencies = crate::plan_dependency_capture(&spec.dependencies, &root)?;
 
     let plan =
-        kiln_spec::load_and_plan(&input, git_state, &filters).map_err(CommandError::input)?;
+        kiln_spec::load_and_plan_with_dependencies(&input, git_state, dependencies, &filters)
+            .map_err(CommandError::input)?;
 
     let engine = Engine::new(root);
     // Engine errors classify themselves: SourceDrift exits 6, all other
@@ -49,7 +51,10 @@ pub fn execute(global: &GlobalArgs, args: RunArgs) -> Result<(), CommandError> {
     Ok(())
 }
 
-fn print_result(global: &GlobalArgs, result: &CampaignResult) -> Result<(), CommandError> {
+pub(crate) fn print_result(
+    global: &GlobalArgs,
+    result: &CampaignResult,
+) -> Result<(), CommandError> {
     let mut stdout = std::io::stdout();
     match global.format {
         OutputFormat::Human => {

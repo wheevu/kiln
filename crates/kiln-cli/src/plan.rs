@@ -33,9 +33,11 @@ pub fn execute(global: &GlobalArgs, args: PlanArgs) -> Result<(), CommandError> 
     // Capture Git state only if spec says capture.git.
     let spec = kiln_spec::load_str(&input).map_err(CommandError::input)?;
     let git_state = crate::plan_git_capture(spec.capture.git, &root)?;
+    let dependencies = crate::plan_dependency_capture(&spec.dependencies, &root)?;
 
     let plan =
-        kiln_spec::load_and_plan(&input, git_state, &filters).map_err(CommandError::input)?;
+        kiln_spec::load_and_plan_with_dependencies(&input, git_state, dependencies, &filters)
+            .map_err(CommandError::input)?;
 
     let output = PlanOutput {
         experiment_id: plan.experiment_id.to_string(),

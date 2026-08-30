@@ -12,6 +12,8 @@ pub(crate) struct RawSpec {
     pub schema: u32,
     pub name: String,
     pub experiment_seed: Option<u64>,
+    #[serde(default)]
+    pub dependencies: BTreeMap<String, String>,
     pub build: Option<RawBuild>,
     pub run: RawRun,
     #[serde(default)]
@@ -45,7 +47,10 @@ pub(crate) struct RawBuild {
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct RawRun {
+    #[serde(default)]
     pub command: String,
+    #[serde(default)]
+    pub argv: Vec<String>,
     #[serde(default)]
     pub cwd: Option<String>,
     #[serde(default)]
@@ -148,6 +153,12 @@ pub(crate) struct RawExecution {
     pub parallelism: u32,
     #[serde(default = "default_true")]
     pub exclusive_machine: bool,
+    #[serde(default)]
+    pub cpu_sets: Vec<Vec<usize>>,
+    #[serde(default = "default_machine_mode")]
+    pub machine_mode: String,
+    #[serde(default = "default_execution_order")]
+    pub order: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -160,6 +171,14 @@ fn default_true() -> bool {
 
 fn default_one() -> u32 {
     1
+}
+
+fn default_machine_mode() -> String {
+    "warm".to_string()
+}
+
+fn default_execution_order() -> String {
+    "plan".to_string()
 }
 
 #[cfg(test)]
@@ -179,6 +198,7 @@ command = "echo hi"
         assert_eq!(raw.schema, 1);
         assert_eq!(raw.name, "test");
         assert_eq!(raw.run.command, "echo hi");
+        assert!(raw.run.argv.is_empty());
         assert!(raw.matrix.is_none());
         assert!(raw.build.is_none());
     }

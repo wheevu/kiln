@@ -1,12 +1,14 @@
 use std::process::ExitCode;
 
 mod args;
+mod bundle;
 mod compare_cmd;
 mod exit;
 mod init;
 mod inspect;
 mod output;
 mod plan;
+mod replicate;
 mod resume;
 mod run_cmd;
 mod set_parser;
@@ -25,6 +27,9 @@ fn main() -> ExitCode {
         args::Command::Inspect(cmd) => inspect::execute(&cli.global, cmd),
         args::Command::Compare(cmd) => compare_cmd::execute(&cli.global, cmd),
         args::Command::Verify(cmd) => verify::execute(&cli.global, cmd),
+        args::Command::Replicate(cmd) => replicate::execute(&cli.global, cmd),
+        args::Command::Export(cmd) => bundle::export(&cli.global, cmd),
+        args::Command::Import(cmd) => bundle::import(&cli.global, cmd),
     };
 
     match result {
@@ -88,6 +93,31 @@ pub(crate) fn plan_git_capture(
     kiln_capture::capture_git(root)
         .map(Some)
         .map_err(CommandError::execution)
+}
+
+/// Capture exact Git state for every named repository in a cross-repo spec.
+pub(crate) fn plan_dependency_capture(
+    dependencies: &std::collections::BTreeMap<String, String>,
+    root: &std::path::Path,
+) -> Result<std::collections::BTreeMap<String, kiln_core::DependencyRevision>, CommandError> {
+    let mut captured = std::collections::BTreeMap::new();
+    for (name, declared_path) in dependencies {
+        let path = std::path::PathBuf::from(declared_path);
+        let resolved = if path.is_absolute() {
+            path.clone()
+        } else {
+            root.join(&path)
+        };
+        let git = kiln_capture::capture_git(&resolved).map_err(CommandError::execution)?;
+        if git.commit.is_none() {
+            return Err(CommandError::execution(anyhow::anyhow!(
+                "dependency '{name}' at {} has no commit to pin",
+                resolved.display()
+            )));
+        }
+        captured.insert(name.clone(), kiln_core::DependencyRevision { path, git });
+    }
+    Ok(captured)
 }
 
 #[cfg(test)]

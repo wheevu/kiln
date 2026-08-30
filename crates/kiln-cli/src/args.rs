@@ -58,6 +58,15 @@ pub enum Command {
 
     /// Verify manifest integrity of an experiment.
     Verify(VerifyArgs),
+
+    /// Run a fresh campaign from a completed campaign's immutable spec.
+    Replicate(ReplicateArgs),
+
+    /// Export a verified campaign as a directory bundle.
+    Export(ExportArgs),
+
+    /// Import a verified directory bundle without changing its evidence.
+    Import(ImportArgs),
 }
 
 #[derive(Parser)]
@@ -105,4 +114,24 @@ pub struct CompareArgs {
 pub struct VerifyArgs {
     /// Full experiment ID (ULID) to verify.
     pub experiment_id: String,
+}
+
+#[derive(Parser)]
+pub struct ReplicateArgs {
+    /// Full source experiment ID (ULID).
+    pub experiment_id: String,
+}
+
+#[derive(Parser)]
+pub struct ExportArgs {
+    /// Full experiment ID (ULID).
+    pub experiment_id: String,
+    /// New directory to create.
+    pub destination: std::path::PathBuf,
+}
+
+#[derive(Parser)]
+pub struct ImportArgs {
+    /// Exported campaign directory containing plan.json and manifest.json.
+    pub bundle: std::path::PathBuf,
 }

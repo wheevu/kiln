@@ -168,8 +168,51 @@ pub fn declare_artifacts(
     allowed_run_dir: &Path,
     artifacts_dir: &Path,
 ) -> Result<ArtifactManifest, CaptureError> {
+    declare_artifacts_with_limit(
+        requests,
+        working_dir,
+        allowed_run_dir,
+        artifacts_dir,
+        u64::MAX,
+    )
+}
+
+/// Copy declared artifacts while rejecting the collection before any copy
+/// when its total source size exceeds `max_total_bytes`.
+pub fn declare_artifacts_with_limit(
+    requests: &[ArtifactRequest],
+    working_dir: &Path,
+    allowed_run_dir: &Path,
+    artifacts_dir: &Path,
+    max_total_bytes: u64,
+) -> Result<ArtifactManifest, CaptureError> {
     let canonical_work = canonicalize_no_symlink(working_dir)?;
     let canonical_allowed = canonicalize_no_symlink(allowed_run_dir)?;
+
+    let mut requested_bytes = 0u64;
+    for request in requests {
+        if request.path.is_absolute() {
+            return Err(CaptureError::ArtifactTraversal(request.path.clone()));
+        }
+        let source = canonicalize_no_symlink(&canonical_work.join(&request.path))?;
+        let metadata = fs::metadata(&source).map_err(|source_error| CaptureError::ArtifactIo {
+            path: source,
+            source: source_error,
+        })?;
+        requested_bytes =
+            requested_bytes
+                .checked_add(metadata.len())
+                .ok_or(CaptureError::ArtifactQuota {
+                    actual: u64::MAX,
+                    limit: max_total_bytes,
+                })?;
+    }
+    if requested_bytes > max_total_bytes {
+        return Err(CaptureError::ArtifactQuota {
+            actual: requested_bytes,
+            limit: max_total_bytes,
+        });
+    }
 
     // Build the artifacts directory without ever creating through a
     // symlink, then use the canonical form for all destination math so
@@ -340,6 +383,24 @@ mod tests {
 
         let expected = hash::sha256_bytes(b"hello artifact");
         assert_eq!(a.sha256, expected);
+    }
+
+    #[test]
+    fn quota_rejects_before_copying_any_artifact() {
+        let tmp = TempDir::new().unwrap();
+        let work = tmp.path().join("run").join("work");
+        let run = tmp.path().join("run");
+        let arts = tmp.path().join("artifacts");
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join("large.bin"), [0u8; 16]).unwrap();
+        let request = [ArtifactRequest {
+            path: PathBuf::from("large.bin"),
+            media_type: None,
+        }];
+
+        let error = declare_artifacts_with_limit(&request, &work, &run, &arts, 8).unwrap_err();
+        assert!(matches!(error, CaptureError::ArtifactQuota { .. }));
+        assert!(!arts.exists());
     }
 
     #[test]

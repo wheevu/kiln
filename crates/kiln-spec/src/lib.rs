@@ -14,7 +14,7 @@ pub use kiln_core::{
 };
 
 pub use error::SpecError;
-pub use plan::{load_and_plan, plan};
+pub use plan::{load_and_plan, load_and_plan_with_dependencies, plan, plan_with_dependencies};
 
 use std::path::Path;
 

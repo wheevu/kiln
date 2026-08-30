@@ -7,7 +7,8 @@ use crate::resolve::{
 };
 use crate::spec::ExperimentSpec;
 use kiln_core::{
-    CommandTemplate, ExperimentId, ExperimentPlan, GitState, ResolvedCommand, RunPlan,
+    CommandTemplate, DependencyRevision, ExperimentId, ExperimentPlan, GitState, ResolvedCommand,
+    RunPlan,
 };
 use std::collections::{BTreeMap, HashSet};
 
@@ -17,6 +18,25 @@ pub fn plan(
     source_revision: Option<GitState>,
     filters: &BTreeMap<String, String>,
 ) -> Result<ExperimentPlan, SpecError> {
+    plan_with_dependencies(spec, source_revision, BTreeMap::new(), filters)
+}
+
+/// Generate a plan with exact Git provenance for named participating repos.
+pub fn plan_with_dependencies(
+    spec: &ExperimentSpec,
+    source_revision: Option<GitState>,
+    dependencies: BTreeMap<String, DependencyRevision>,
+    filters: &BTreeMap<String, String>,
+) -> Result<ExperimentPlan, SpecError> {
+    let provenance_matches = dependencies.len() == spec.dependencies.len()
+        && spec.dependencies.iter().all(|(name, declared_path)| {
+            dependencies
+                .get(name)
+                .is_some_and(|revision| revision.path == std::path::PathBuf::from(declared_path))
+        });
+    if !provenance_matches {
+        return Err(SpecError::DependencyProvenanceMismatch);
+    }
     // Expand matrix
     let mut rows = expand_matrix(&spec.matrix);
 
@@ -86,6 +106,21 @@ pub fn plan(
         }
     }
 
+    match spec.execution_order.as_str() {
+        "plan" => {}
+        "alternating" => runs.sort_by_key(|run| run.repetition),
+        "seeded-random" => {
+            let mut state = experiment_seed.max(1);
+            for index in (1..runs.len()).rev() {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                runs.swap(index, state as usize % (index + 1));
+            }
+        }
+        _ => unreachable!("execution order was validated"),
+    }
+
     // Resolve build template (campaign-level, no matrix/run placeholders)
     let build = match &spec.build {
         Some(template) => Some(resolve_campaign_command(
@@ -104,9 +139,12 @@ pub fn plan(
         spec_hash,
         experiment_seed,
         source_revision,
+        dependencies,
         build,
         runs,
         capture: spec.capture.clone(),
+        parallelism: spec.parallelism,
+        cpu_sets: spec.cpu_sets.clone(),
         exclusive_machine: spec.exclusive_machine,
     })
 }
@@ -134,6 +172,18 @@ pub fn load_and_plan(
     let raw: crate::raw::RawSpec = toml::from_str(input).map_err(SpecError::toml_parse)?;
     let spec = crate::spec::validate(raw)?;
     plan(&spec, source_revision, filters)
+}
+
+/// Load and plan with pre-captured cross-repository provenance.
+pub fn load_and_plan_with_dependencies(
+    input: &str,
+    source_revision: Option<GitState>,
+    dependencies: BTreeMap<String, DependencyRevision>,
+    filters: &BTreeMap<String, String>,
+) -> Result<ExperimentPlan, SpecError> {
+    let raw: crate::raw::RawSpec = toml::from_str(input).map_err(SpecError::toml_parse)?;
+    let spec = crate::spec::validate(raw)?;
+    plan_with_dependencies(&spec, source_revision, dependencies, filters)
 }
 
 #[cfg(test)]
@@ -196,6 +246,24 @@ command = "echo 2"
         let p1 = load_and_plan(t1, None, &BTreeMap::new()).unwrap();
         let p2 = load_and_plan(t2, None, &BTreeMap::new()).unwrap();
         assert_ne!(p1.spec_hash, p2.spec_hash);
+    }
+
+    #[test]
+    fn dependency_paths_are_part_of_the_spec_hash() {
+        let first = r#"
+schema = 1
+name = "cross-repo"
+
+[dependencies]
+target = "../target-a"
+
+[run]
+command = "true"
+"#;
+        let second = first.replace("../target-a", "../target-b");
+        let first_spec = crate::load_str(first).unwrap();
+        let second_spec = crate::load_str(&second).unwrap();
+        assert_ne!(first_spec.spec_hash(), second_spec.spec_hash());
     }
 
     #[test]
@@ -450,6 +518,8 @@ command = "echo hi"
             untracked_count: 0,
             untracked_sha256: None,
             submodule_state_sha256: None,
+            submodules: BTreeMap::new(),
+            worktree_state_sha256: None,
         };
         // Two plannings get different generated experiment IDs; source
         // revision differs between the two plans. The spec hash must not.
@@ -509,6 +579,8 @@ command = "echo hi"
             untracked_count: 0,
             untracked_sha256: None,
             submodule_state_sha256: None,
+            submodules: BTreeMap::new(),
+            worktree_state_sha256: None,
         };
         let p = load_and_plan(toml, Some(git.clone()), &BTreeMap::new()).unwrap();
         assert_eq!(
@@ -790,4 +862,52 @@ command = "echo teardown"
         assert!(p.runs[0].setup[1].script.contains("setup2"));
         assert_eq!(p.runs[0].teardown.len(), 1);
     }
+}
+#[test]
+fn argv_mode_resolves_each_argument_without_shell_escaping() {
+    let input = r#"
+schema = 1
+name = "argv"
+
+[run]
+argv = ["printf", "[%s]", "{value}"]
+
+[matrix]
+value = ["space and $shell"]
+"#;
+    let plan = load_and_plan(input, None, &BTreeMap::new()).unwrap();
+    assert!(plan.runs[0].command.script.is_empty());
+    assert_eq!(
+        plan.runs[0].command.argv,
+        ["printf", "[%s]", "space and $shell"]
+    );
+}
+
+#[test]
+fn parallel_specs_require_explicit_disjoint_cpu_sets() {
+    let missing = r#"
+schema = 1
+name = "parallel"
+[run]
+command = "true"
+[execution]
+parallelism = 2
+"#;
+    assert!(matches!(
+        load_and_plan(missing, None, &BTreeMap::new()),
+        Err(SpecError::CpuSetCount { .. })
+    ));
+
+    let valid = r#"
+schema = 1
+name = "parallel"
+[run]
+command = "true"
+[execution]
+parallelism = 2
+cpu_sets = [[0], [1]]
+"#;
+    let plan = load_and_plan(valid, None, &BTreeMap::new()).unwrap();
+    assert_eq!(plan.parallelism, 2);
+    assert_eq!(plan.cpu_sets, [vec![0], vec![1]]);
 }

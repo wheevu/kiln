@@ -1,0 +1,24 @@
+schema = 1
+name = "showcase-lab-four-repo"
+
+# Cross-repo showcase: Kiln pins 4 stra-ta repos and runs a verified step per target.
+# Norn (concurrency), Weir (durable I/O), Loki (fault injection), Fenrir (adversarial search)
+# All commits are hashed into the plan and verified on resume.
+
+[dependencies]
+norn = "../norn"
+weir = "../weir"
+loki = "../loki"
+fenrir = "../fenrir"
+
+[run]
+command = "sh scripts/showcase_step.sh {target} {seed}"
+repetitions = 1
+
+[matrix]
+target = ["norn", "weir", "loki", "fenrir"]
+seed = [42, 43]
+
+[execution]
+parallelism = 1
+order = "plan"

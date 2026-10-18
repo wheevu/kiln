@@ -831,7 +831,7 @@ fn verify_campaign_dir(campaign_dir: &Path) -> Result<VerifyReport, StoreError> 
         }
     }
 
-    let actual = collect_manifest(&campaign_dir)?;
+    let actual = collect_manifest(campaign_dir)?;
     let mut expected_map: BTreeMap<String, &ManifestEntry> = BTreeMap::new();
     for e in &manifest.entries {
         expected_map.insert(e.path.clone(), e);

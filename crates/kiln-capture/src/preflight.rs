@@ -49,7 +49,6 @@ pub fn run_preflight(
     let environment = capture_environment()?;
     let logical_cpus = environment.logical_cpus;
     if let Some(count) = logical_cpus {
-        let count = count as usize;
         for cpu in cpu_sets.iter().flatten() {
             if *cpu >= count {
                 return Err(CaptureError::PreflightCpu {

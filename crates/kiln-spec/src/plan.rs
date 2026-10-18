@@ -32,7 +32,7 @@ pub fn plan_with_dependencies(
         && spec.dependencies.iter().all(|(name, declared_path)| {
             dependencies
                 .get(name)
-                .is_some_and(|revision| revision.path == std::path::PathBuf::from(declared_path))
+                .is_some_and(|revision| revision.path == *declared_path)
         });
     if !provenance_matches {
         return Err(SpecError::DependencyProvenanceMismatch);
